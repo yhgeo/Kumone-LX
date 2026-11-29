@@ -350,15 +350,17 @@ final class LXSourceManager: ObservableObject {
             return TestResult(key: key, name: key, ok: false, elapsed: 0,
                               platform: nil, message: "未找到音源")
         }
-        // 测试探针：用歌名关键词让音源自己 search，拿到该平台真实 musicInfo
-        // （songmid/hash/rid），而不是硬编码一个可能失效的网易云数字 id。
-        let fallbackSample: [String: Any] = [
+        // 测试探针：与真实播放完全相同的数字 id musicInfo。
+        // 本地 node 实测（probe.js）：数字 id 在 suyin/fish 等音源能正常取到直链，
+        // 而先 search 反而会命中「晴天 (Live)」等错误版本导致 musicUrl 失败。
+        // 因此策略为：先用数字 id 遍历所有平台（= 播放行为）；全失败才用 search 兜底。
+        let sample: [String: Any] = [
             "id": "1295216600", "songId": "1295216600", "songid": "1295216600",
             "name": "晴天", "songname": "晴天",
             "singer": "周杰伦", "artist": "周杰伦",
             "duration": 269000,
         ]
-        let keyword = "晴天 周杰伦"
+        let keyword = "晴天"
         let start = Date()
         let diag = PlaybackDiagnostics.shared
         diag.log("测试", "开始测试音源 \(meta.name) key=\(key)")
@@ -369,34 +371,44 @@ final class LXSourceManager: ObservableObject {
         }
         let platforms = engine.availableSources()
         let platformCount = platforms.count
-        // 对每个支持 search 的平台，先搜索得到完整 musicInfo 再测 musicUrl。
-        // 这是 LX 客户端真实流程；只有数字 id 会报「缺少 songmid/hash」导致假阴性。
-        var musicInfoByPlatform: [String: [String: Any]] = [:]
-        for platform in platforms where engine.supportsSearch(platform: platform) {
-            let songs = await engine.search(platform: platform, keyword: keyword, timeout: 4)
-            if let first = songs.first {
-                musicInfoByPlatform[platform] = first
-                diag.log("测试", "\(meta.name) search[\(platform)] 命中: \(first["name"] as? String ?? "?")")
-            }
-        }
         diag.log("测试", "\(meta.name) 上报平台 \(platformCount) 个")
+
+        // 只做一次 search 兜底：数字 id 全平台失败时才用，避免每次都搜到 Live 版。
+        var searchInfoByPlatform: [String: [String: Any]] = [:]
 
         var qualityResults: [QualityResult] = []
         var firstOK: LXResolvedURL?
         // 用官方五档逐档测；每档映射成 lx 音质值，显示用官方中文名。
-        // 每个音质档位尝试所有上报平台，任一平台成功即该档通过（与真实播放一致）。
         for q in testQualities {
             let qStart = Date()
             let lxQ = Self.lxQuality(for: q)
             var hit: LXResolvedURL?
+            var lastDiag = ""
+            // 第一轮：数字 id（与真实播放一致）
             for platform in platforms {
-                // 优先用 search 得到的完整 musicInfo（含 songmid/hash），否则回退基础 id
-                let info = musicInfoByPlatform[platform] ?? fallbackSample
-                if let result = await engine.resolveForPlatform(platform, musicInfo: info,
-                                                                 quality: lxQ, timeout: min(timeout, 4)),
+                if let result = await engine.resolveForPlatform(platform, musicInfo: sample,
+                                                                 quality: lxQ, timeout: timeout),
                    let finalURL = await verifyAudioURL(result.url) {
                     hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
                     break
+                }
+                lastDiag = engine.diagnostic()
+            }
+            // 第二轮兜底：仅当数字 id 全失败且音源支持 search，才用 search 的 musicInfo
+            if hit == nil {
+                for platform in platforms where engine.supportsSearch(platform: platform) {
+                    if searchInfoByPlatform[platform] == nil {
+                        let songs = await engine.search(platform: platform, keyword: keyword, timeout: 4)
+                        if let first = songs.first { searchInfoByPlatform[platform] = first }
+                    }
+                    guard let info = searchInfoByPlatform[platform] else { continue }
+                    if let result = await engine.resolveForPlatform(platform, musicInfo: info,
+                                                                     quality: lxQ, timeout: timeout),
+                       let finalURL = await verifyAudioURL(result.url) {
+                        hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
+                        break
+                    }
+                    lastDiag = engine.diagnostic()
                 }
             }
             let e = Date().timeIntervalSince(qStart)
@@ -406,8 +418,7 @@ final class LXSourceManager: ObservableObject {
                 if firstOK == nil { firstOK = result }
             } else {
                 qualityResults.append(QualityResult(quality: q, ok: false, elapsed: e))
-                let d = engine.diagnostic()
-                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✗ \(String(format:"%.1f",e))s 全平台失败 诊断=\(d)")
+                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✗ \(String(format:"%.1f",e))s 全平台失败 诊断=\(lastDiag.isEmpty ? "无" : lastDiag)")
             }
             // 默认五档时：前三档有损全失败就跳过后两档无损；用户自定义时全测。
             if qualities == nil, q == Self.testQualities[2], firstOK == nil { break }
