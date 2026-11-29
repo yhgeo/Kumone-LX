@@ -2,6 +2,12 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.2.7 - 2026-11-29
+
+- 音源测试改为「先 search 拿真实 musicInfo（songmid/hash/rid）再 musicUrl」，对齐 LX 客户端真实流程
+- 修复测试假阴性：此前硬编码失效的网易云 id + 缺 songmid/hash，导致可用音源被误判失败
+- 每档音质遍历所有上报平台，任一成功即通过（与播放行为一致）
+
 ## 0.2.6 - 2026-11-25
 
 - 修复下载超时 -1001：网络访问权限拆分（廉价/受限网络放行），仅蜂窝受设置控制
