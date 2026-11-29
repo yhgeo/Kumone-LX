@@ -86,7 +86,12 @@ play(tracks:) / togglePlayPause / advanceToNext
 - 症状：播放时 6 个音源能成功（fish/星海/轻量/非常刀等），但音源测试只有 2 个通过；诊断全是「缺少 songmid 或 hash」「网易云歌曲ID不存在」。
 - 根因：测试探针硬编码了一个失效的网易云数字 id（`1295216600`，实测官方接口已返回空），且只给数字 id。而 LX 客户端真实流程是**先 search 拿到该平台完整 musicInfo（含 songmid/hash/rid），再 musicUrl**——很多音源（星海 kg、fish kg）的 musicUrl 强制要求 `musicInfo.hash ?? songmid`，只有数字 id 必然失败。
 - 修复：引擎新增 `search(platform:keyword:)` 与 `supportsSearch(platform:)`；`testSource` 对每个支持 search 的平台先用「晴天 周杰伦」搜索得到完整 musicInfo，再用 `resolveForPlatform` 逐档测试；每档遍历所有平台，任一成功即通过（与播放行为一致）；search 失败才回退基础 id。
-- 教训：音源测试必须复刻客户端真实调用顺序（search→musicUrl），不能只喂播放侧的同款简化 musicInfo。
+- **反转（v0.2.8，本地实测纠正）**：上面"先 search"的方案经本地 node `probe.js` 精确对比后**被推翻**。同一音源同档音质：
+  - 数字 id 策略（A）：suyin kw ✓ 8MB、fish wy/tx/mg ✓、feichangdao kw 有音频；
+  - search 策略（B）：suyin kw 命中「晴天 (Live)」错误版本 → musicUrl 失败，且大多数音源根本不支持 search（B[kw] 不支持 search）。
+  - iOS 新日志实证：`溯音 search[kw] 命中: 晴天 (Live)` → higher ✗，而播放时同一个溯音用数字 id 成功。
+  - 结论：**search 是帮倒忙**。最终方案：数字 id 优先遍历所有平台（= 真实播放行为），全平台失败才用 search 兜底（少数需要 songmid/hash 的音源）。失败诊断记录真正失败平台，不被后续平台覆盖。
+- 教训：改测试逻辑前先用本地 node 忠实复刻宿主跑一遍对比（probe.js 的 A/B 策略），别凭推断。本地网络对部分音源 CDN 不通（sayqz.com DNS、星海需 token），这是网络侧限制，不影响策略判断。
 
 **音质映射**（与官方五档对齐）：标准→128k、较高/极高→320k、无损→flac、Hi-Res→flac24bit。
 
