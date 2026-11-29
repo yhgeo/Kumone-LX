@@ -81,6 +81,13 @@ play(tracks:) / togglePlayPause / advanceToNext
 
 `resolve()`（播放）与 `testSource()`（测试）共用此验证，假 URL 淘汰换下一个音源，并配合失败冷却黑名单（5 分钟）避免重复试错。
 
+**音源测试假阴性的根治（对照 iOS LX 客户端 `Lx_Music_Decrypted.ipa` 的 user-api-preload.js）**：
+
+- 症状：播放时 6 个音源能成功（fish/星海/轻量/非常刀等），但音源测试只有 2 个通过；诊断全是「缺少 songmid 或 hash」「网易云歌曲ID不存在」。
+- 根因：测试探针硬编码了一个失效的网易云数字 id（`1295216600`，实测官方接口已返回空），且只给数字 id。而 LX 客户端真实流程是**先 search 拿到该平台完整 musicInfo（含 songmid/hash/rid），再 musicUrl**——很多音源（星海 kg、fish kg）的 musicUrl 强制要求 `musicInfo.hash ?? songmid`，只有数字 id 必然失败。
+- 修复：引擎新增 `search(platform:keyword:)` 与 `supportsSearch(platform:)`；`testSource` 对每个支持 search 的平台先用「晴天 周杰伦」搜索得到完整 musicInfo，再用 `resolveForPlatform` 逐档测试；每档遍历所有平台，任一成功即通过（与播放行为一致）；search 失败才回退基础 id。
+- 教训：音源测试必须复刻客户端真实调用顺序（search→musicUrl），不能只喂播放侧的同款简化 musicInfo。
+
 **音质映射**（与官方五档对齐）：标准→128k、较高/极高→320k、无损→flac、Hi-Res→flac24bit。
 
 ## 5. 官方风控（-460 检测到您的网络环境存在风险）
