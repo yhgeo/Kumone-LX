@@ -195,7 +195,7 @@ final class LXSourceManager: ObservableObject {
         request.httpMethod = "GET"
         request.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-        request.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        // 不带 Referer：与播放/下载链路一致，且 music.163.com Referer 会触发酷我/网易防盗链。
         request.timeoutInterval = 4
         do {
             let (data, response) = try await URLSession.shared.data(for: request)
@@ -384,10 +384,16 @@ final class LXSourceManager: ObservableObject {
             let lxQ = Self.lxQuality(for: q)
             var hit: LXResolvedURL?
             var lastDiag = ""
+            // 整体 deadline：用户设的 timeout 是「这一档的总预算」，不是每个平台的预算。
+            // 之前每平台各吃 timeout 导致串行累加（5平台×5s=25s），实际远超设定值。
+            let deadline = qStart.addingTimeInterval(timeout)
+            func remaining() -> TimeInterval { max(0, deadline.timeIntervalSinceNow) }
+
             // 第一轮：数字 id（与真实播放一致）
-            for platform in platforms {
+            for platform in platforms where remaining() > 0.3 {
+                let budget = min(timeout, remaining())
                 if let result = await engine.resolveForPlatform(platform, musicInfo: sample,
-                                                                 quality: lxQ, timeout: timeout),
+                                                                 quality: lxQ, timeout: budget),
                    let finalURL = await verifyAudioURL(result.url) {
                     hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
                     break
@@ -396,14 +402,15 @@ final class LXSourceManager: ObservableObject {
             }
             // 第二轮兜底：仅当数字 id 全失败且音源支持 search，才用 search 的 musicInfo
             if hit == nil {
-                for platform in platforms where engine.supportsSearch(platform: platform) {
+                for platform in platforms where engine.supportsSearch(platform: platform) && remaining() > 0.3 {
                     if searchInfoByPlatform[platform] == nil {
-                        let songs = await engine.search(platform: platform, keyword: keyword, timeout: 4)
+                        let songs = await engine.search(platform: platform, keyword: keyword,
+                                                        timeout: min(3, remaining()))
                         if let first = songs.first { searchInfoByPlatform[platform] = first }
                     }
-                    guard let info = searchInfoByPlatform[platform] else { continue }
+                    guard let info = searchInfoByPlatform[platform], remaining() > 0.3 else { continue }
                     if let result = await engine.resolveForPlatform(platform, musicInfo: info,
-                                                                     quality: lxQ, timeout: timeout),
+                                                                     quality: lxQ, timeout: min(timeout, remaining())),
                        let finalURL = await verifyAudioURL(result.url) {
                         hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
                         break

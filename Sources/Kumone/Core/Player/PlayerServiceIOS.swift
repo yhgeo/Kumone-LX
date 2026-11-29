@@ -1030,13 +1030,14 @@ final class PlayerService: ObservableObject {
     ) async -> ResolvedURLLoadResult {
         // Skip a CDN host that just failed to connect (see CDNHost).
         let remote = CDNHost.preferred(for: url)
-        // 第三方音源（LX/内置）的 CDN 常要求浏览器 UA 与 Referer，
-        // 裸 AVURLAsset / URLRequest 会被拒（表现为"LX成功却立刻跳过"）。
+        // 第三方音源（LX/内置）的 CDN 要浏览器 UA；但不要带 Referer——
+        // 实测 music.163.com Referer 会让酷我/网易 CDN 触发防盗链，
+        // 表现为「验证通过但 AVPlayer 加载失败 → VIP 歌曲跳过」。
+        // 下载链路（v0.2.5）已验证去掉 Referer 后正常，这里对齐。
         let isThirdParty = unblockSource != nil
         var headers: [String: String] = [:]
         if isThirdParty {
             headers["User-Agent"] = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15"
-            headers["Referer"] = "https://music.163.com/"
         }
         var assetOptions: [String: Any]? = nil
         if !headers.isEmpty { assetOptions = ["AVURLAssetHTTPHeaderFieldsKey": headers] }
