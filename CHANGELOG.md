@@ -2,6 +2,12 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.2.8 - 2026-11-29
+
+- 音源测试改回「数字 id 优先」（与真实播放一致），search 降为兜底
+- 本地 node probe.js 实测：search 会命中「晴天 (Live)」等错误版本导致 musicUrl 失败；数字 id 在 suyin/fish 等音源正常取链
+- 失败诊断改为记录真正失败平台，不再被后续平台覆盖
+
 ## 0.2.7 - 2026-11-29
 
 - 音源测试改为「先 search 拿真实 musicInfo（songmid/hash/rid）再 musicUrl」，对齐 LX 客户端真实流程
