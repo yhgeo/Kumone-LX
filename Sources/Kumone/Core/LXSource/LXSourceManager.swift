@@ -350,44 +350,67 @@ final class LXSourceManager: ObservableObject {
             return TestResult(key: key, name: key, ok: false, elapsed: 0,
                               platform: nil, message: "未找到音源")
         }
-        let sample: [String: Any] = [
+        // 测试探针：用歌名关键词让音源自己 search，拿到该平台真实 musicInfo
+        // （songmid/hash/rid），而不是硬编码一个可能失效的网易云数字 id。
+        let fallbackSample: [String: Any] = [
             "id": "1295216600", "songId": "1295216600", "songid": "1295216600",
             "name": "晴天", "songname": "晴天",
             "singer": "周杰伦", "artist": "周杰伦",
             "duration": 269000,
         ]
+        let keyword = "晴天 周杰伦"
         let start = Date()
         let diag = PlaybackDiagnostics.shared
         diag.log("测试", "开始测试音源 \(meta.name) key=\(key)")
         await engine.loadScript(meta.rawScript, key: key)
-        // 异步 inited 的音源最多轮询 150ms 等平台上报，避免固定 300ms 浪费。
-        for _ in 0..<3 where engine.availableSources().isEmpty {
+        // 异步 inited 的音源轮询等平台上报（最多 300ms）。
+        for _ in 0..<6 where engine.availableSources().isEmpty {
             try? await Task.sleep(for: .milliseconds(50))
         }
-        let platformCount = engine.availableSources().count
+        let platforms = engine.availableSources()
+        let platformCount = platforms.count
+        // 对每个支持 search 的平台，先搜索得到完整 musicInfo 再测 musicUrl。
+        // 这是 LX 客户端真实流程；只有数字 id 会报「缺少 songmid/hash」导致假阴性。
+        var musicInfoByPlatform: [String: [String: Any]] = [:]
+        for platform in platforms where engine.supportsSearch(platform: platform) {
+            let songs = await engine.search(platform: platform, keyword: keyword, timeout: 4)
+            if let first = songs.first {
+                musicInfoByPlatform[platform] = first
+                diag.log("测试", "\(meta.name) search[\(platform)] 命中: \(first["name"] as? String ?? "?")")
+            }
+        }
         diag.log("测试", "\(meta.name) 上报平台 \(platformCount) 个")
 
         var qualityResults: [QualityResult] = []
         var firstOK: LXResolvedURL?
-        // 用官方五档逐档测；每档映射成 lx 音质值传给音源，显示用官方中文名。
-        // 先测有损三档（标准/较高/极高），全失败则跳过无损两档。每档最多 2 秒。
-        for (idx, q) in testQualities.enumerated() {
-            // 默认五档时：前三档有损全失败就跳过后两档无损；用户自定义时全测。
-            if qualities == nil, idx >= 3, firstOK == nil { break }
+        // 用官方五档逐档测；每档映射成 lx 音质值，显示用官方中文名。
+        // 每个音质档位尝试所有上报平台，任一平台成功即该档通过（与真实播放一致）。
+        for q in testQualities {
             let qStart = Date()
             let lxQ = Self.lxQuality(for: q)
-            if let result = try? await engine.resolve(musicInfo: sample, quality: lxQ, timeout: timeout),
-               let finalURL = await verifyAudioURL(result.url) {
-                let e = Date().timeIntervalSince(qStart)
+            var hit: LXResolvedURL?
+            for platform in platforms {
+                // 优先用 search 得到的完整 musicInfo（含 songmid/hash），否则回退基础 id
+                let info = musicInfoByPlatform[platform] ?? fallbackSample
+                if let result = await engine.resolveForPlatform(platform, musicInfo: info,
+                                                                 quality: lxQ, timeout: min(timeout, 4)),
+                   let finalURL = await verifyAudioURL(result.url) {
+                    hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
+                    break
+                }
+            }
+            let e = Date().timeIntervalSince(qStart)
+            if let result = hit {
                 qualityResults.append(QualityResult(quality: q, ok: true, elapsed: e))
-                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(result.sourceName) host=\(finalURL.host() ?? "?")")
-                if firstOK == nil { firstOK = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name) }
+                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(result.sourceName) host=\(result.url.host() ?? "?")")
+                if firstOK == nil { firstOK = result }
             } else {
-                let e = Date().timeIntervalSince(qStart)
                 qualityResults.append(QualityResult(quality: q, ok: false, elapsed: e))
                 let d = engine.diagnostic()
-                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✗ \(String(format:"%.1f",e))s 验证失败/未返回 诊断=\(d)")
+                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✗ \(String(format:"%.1f",e))s 全平台失败 诊断=\(d)")
             }
+            // 默认五档时：前三档有损全失败就跳过后两档无损；用户自定义时全测。
+            if qualities == nil, q == Self.testQualities[2], firstOK == nil { break }
         }
 
         let ok = firstOK != nil

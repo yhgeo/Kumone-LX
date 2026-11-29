@@ -463,8 +463,70 @@ final class LXSourceEngine {
         }
     }
 
+    /// 用指定平台的完整 musicInfo 解析播放地址（测试专用，先 search 再 musicUrl）。
+    func resolveForPlatform(_ platform: String, musicInfo: [String: Any],
+                            quality: String, timeout: TimeInterval) async -> LXResolvedURL? {
+        await resolveOne(platform: platform, musicInfo: musicInfo, quality: quality, timeout: timeout)
+    }
+
+    /// 用音源脚本的 search 动作搜索歌曲，拿到该平台完整的 musicInfo
+    /// （含 songmid/hash/rid 等 musicUrl 必需的字段）。
+    /// LX 客户端真实流程就是「先 search 再 musicUrl」，只给数字 id 会报
+    /// 「缺少 songmid 或 hash」。返回空数组表示此平台不支持搜索或未找到。
+    func search(platform: String, keyword: String, timeout: TimeInterval = 8) async -> [[String: Any]] {
+        await withCheckedContinuation { (cont: CheckedContinuation<[[String: Any]], Never>) in
+            queue.async {
+                guard let ctx = self.context,
+                      let handler = self.requestHandlers[platform] ?? self.requestHandlers[".__pending__"] else {
+                    cont.resume(returning: [])
+                    return
+                }
+                let payload: [String: Any] = [
+                    "source": platform,
+                    "action": "search",
+                    "info": ["keyword": keyword, "page": 1, "limit": 10],
+                ]
+                guard let promise = handler.call(withArguments: [JSValue(object: payload, in: ctx)!]) else {
+                    cont.resume(returning: [])
+                    return
+                }
+                var finished = false
+                let finish: ([[String: Any]]) -> Void = { result in
+                    guard !finished else { return }
+                    finished = true
+                    cont.resume(returning: result)
+                }
+                let then = promise.objectForKeyedSubscript("then" as NSString)
+                if then != nil, then?.isNull != true, then?.isUndefined != true {
+                    let onFulfilled: @convention(block) (JSValue?) -> Void = { [weak self] value in
+                        guard let self else { return }
+                        let raw = value?.toArray() ?? []
+                        let list = raw.compactMap { $0 as? [String: Any] }
+                        self.queue.async { finish(list) }
+                    }
+                    let onRejected: @convention(block) (JSValue?) -> Void = { value in
+                        self.lastDiagnostic = "[search:\(platform)] \(value?.toString() ?? "失败")"
+                        finish([])
+                    }
+                    promise.invokeMethod("then", withArguments: [
+                        JSValue(object: onFulfilled, in: ctx)!,
+                        JSValue(object: onRejected, in: ctx)!,
+                    ])
+                    self.queue.asyncAfter(deadline: .now() + max(1, timeout)) { finish([]) }
+                } else {
+                    finish(promise.toArray() as? [[String: Any]] ?? [])
+                }
+            }
+        }
+    }
+
     func availableSources() -> [String] {
         queue.sync { Array(capabilities.keys).sorted() }
+    }
+
+    /// 该平台是否声明支持 search 动作。
+    func supportsSearch(platform: String) -> Bool {
+        queue.sync { (capabilities[platform] ?? []).contains("search") }
     }
 
     func diagnostic() -> String {
