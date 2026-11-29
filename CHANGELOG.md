@@ -2,6 +2,11 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.2.9 - 2026-11-29
+
+- 音源测试超时改为整体 deadline：设 5 秒即整档最多 5 秒，不再按平台串行累加到 20 秒
+- 播放链路去掉 Referer（与下载一致），修复 VIP 歌曲「LX 验证通过却跳过」
+
 ## 0.2.8 - 2026-11-29
 
 - 音源测试改回「数字 id 优先」（与真实播放一致），search 降为兜底
