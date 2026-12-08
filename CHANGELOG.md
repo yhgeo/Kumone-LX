@@ -2,6 +2,30 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.3.4 - 2026-12-08
+
+修 0.3.3 仍闪退（日志停在「ikun音源 上报平台 3 个」后 3 秒）。
+
+### 根因：releaseContext 没让在飞的回调失效
+`releaseContext()` 只清了 `context`，没有递增 `shimGeneration`。ikun 脚本顶层有
+`if (UPDATE_ENABLE) checkUpdate();`——一个不 await 的后台请求。测试结束调用
+`releaseContext()` 释放 JSContext 后，这个请求的 completion 仍然通过代次检查，
+对着已释放的 context 调 `JSValue` → `EXC_BAD_ACCESS`。
+
+修复：`releaseContext()` 第一件事就是 `shimGeneration += 1`。
+
+### console 参数类型
+`console.log` 的 block 声明成 `(String) -> Void`，JSC 会对参数做隐式 toString。
+脚本传对象/undefined 时可能崩。改成 `(JSValue?) -> Void`，并补齐
+`group/groupEnd/table/trace/dir/time/timeEnd/assert`（ikun 调 `console.group`，
+缺失就是 TypeError）。
+
+### JSON 响应解析成对象
+官方 mobile 宿主把 JSON 响应解析成对象再交给脚本：ikun 直接读 `body.code`/`body.url`，
+huibq/qdy/xinghai 同理。之前返回字符串，`body.code` 是 undefined，ikun 必抛
+「unknow error」。所有用 `JSON.parse` 的脚本（suyin/qingliang/jiexiang/xinglan/helloworld）
+都写了 `typeof body === 'string'` 判断，返回对象不会破坏它们。
+
 ## 0.3.3 - 2026-12-08
 
 修 0.3.2 仍闪退（日志停在「长青 上报平台 5 个」），并让音源测试并发。

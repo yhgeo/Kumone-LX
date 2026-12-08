@@ -136,12 +136,19 @@ final class LXSourceEngine {
         }
 
         // console：只取第一个参数转字符串，足够脚本调试用
-        let logFn: @convention(block) (String) -> Void = { msg in
-            NSLog("[LX] %@", msg)
+        // 参数必须是 JSValue?：脚本经常 console.log("x", someObject) 甚至只传对象，
+        // 声明成 String 时 JSC 会对参数做隐式 toString，遇到 undefined/循环引用会崩。
+        let logFn: @convention(block) (JSValue?) -> Void = { value in
+            NSLog("[LX] %@", value?.toString() ?? "nil")
         }
         let console = JSValue(newObjectIn: ctx)!
-        for level in ["log", "warn", "error", "info", "debug"] {
+        for level in ["log", "warn", "error", "info", "debug", "trace", "dir"] {
             console.setObject(JSValue(object: logFn, in: ctx), forKeyedSubscript: level as NSString)
+        }
+        // group / groupEnd / table / time 等：脚本会无脑调用，缺失就是 TypeError
+        let noopFn: @convention(block) (JSValue?) -> Void = { _ in }
+        for level in ["group", "groupEnd", "groupCollapsed", "table", "time", "timeEnd", "assert"] {
+            console.setObject(JSValue(object: noopFn, in: ctx), forKeyedSubscript: level as NSString)
         }
         ctx.setObject(console, forKeyedSubscript: "console" as NSString)
 
@@ -268,14 +275,23 @@ final class LXSourceEngine {
                         return
                     }
                     let http = response as? HTTPURLResponse
+                    let contentType = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
                     let bodyValue: Any
                     if wantsBinary, let data {
                         // 官方 binary 模式返回 Buffer/Uint8Array
                         bodyValue = uint8Ctor.call(withArguments: [data.map { NSNumber(value: $0) }])
                             ?? NSNull()
                     } else if let data {
-                        bodyValue = String(data: data, encoding: .utf8)
+                        let text = String(data: data, encoding: .utf8)
                             ?? String(data: data, encoding: .isoLatin1) ?? ""
+                        // 官方 mobile 宿主把 JSON 响应解析成对象再交给脚本：
+                        // ikun 直接读 body.code / body.url，huibq/qdy/xinghai 同理。
+                        // 所有用 JSON.parse 的脚本都写了 typeof body === 'string' 判断，返回对象不会破坏它们。
+                        if let obj = LXSourceEngine.jsonObject(from: text, contentType: contentType) {
+                            bodyValue = obj
+                        } else {
+                            bodyValue = text
+                        }
                     } else {
                         bodyValue = ""
                     }
@@ -512,6 +528,20 @@ final class LXSourceEngine {
         self.lxValue = lx
     }
 
+    /// 响应体是 JSON 就解析成对象，否则原样返回字符串。
+    /// 官方 mobile 宿主就是这么做的：ikun 的 `body.code`、huibq 的 `body.data`
+    /// 都依赖对象；而用 JSON.parse 的脚本都做了 typeof 判断，两种都能吃。
+    static func jsonObject(from text: String, contentType: String) -> Any? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let looksJSON = contentType.contains("json")
+            || trimmed.hasPrefix("{")
+            || trimmed.hasPrefix("[")
+        guard looksJSON, let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return obj
+    }
+
     /// 回调安全调用：统一切到 JS 队列执行。
     /// 必须校验代次：脚本已切换时旧 JSContext 可能已释放，
     /// 再对旧 JSValue 调 call 会直接 EXC_BAD_ACCESS。
@@ -573,6 +603,10 @@ final class LXSourceEngine {
     /// 只清引用不会立刻还内存，必须断环 + 强制 GC，否则并发测试 19 个音源会把内存打爆。
     func releaseContext() {
         queue.sync {
+            // 关键：递增代次，让所有在飞的回调（ikun 顶层 checkUpdate、URLSession completion、
+            // Promise then）全部失效。只清 context 不递增，回调会通过代次检查，
+            // 对着已释放的 JSContext 调 JSValue → EXC_BAD_ACCESS。
+            shimGeneration += 1
             timers.values.forEach { $0.cancel() }
             timers.removeAll()
             requestHandlers.removeAll()
