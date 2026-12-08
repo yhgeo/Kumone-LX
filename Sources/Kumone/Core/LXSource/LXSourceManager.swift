@@ -43,7 +43,7 @@ final class LXSourceManager: ObservableObject {
     }
 
     private let log = Logger(subsystem: "sb.moe.kumone", category: "lx-source-mgr")
-    private let engine = LXSourceEngine.shared
+    private let sharedEngine = LXSourceEngine.shared
     private let fm = FileManager.default
     private let root: URL
     private let enabledKey = "lx.enabledSources"
@@ -115,8 +115,8 @@ final class LXSourceManager: ObservableObject {
         }
         let meta0 = LXSourceEngine.parseMeta(trimmed, key: "tmp")
         let key = uniqueKey(providedKey, raw: trimmed, meta: meta0)
-        await engine.loadScript(trimmed, key: key)
-        await engine.waitForInit(timeout: 1.0)
+        await sharedEngine.loadScript(trimmed, key: key)
+        await sharedEngine.waitForInit(timeout: 1.0)
         var meta = LXSourceEngine.parseMeta(trimmed, key: key)
         meta.remoteURL = remoteURL
         try? trimmed.write(to: fileURL(for: key), atomically: true, encoding: .utf8)
@@ -305,8 +305,8 @@ final class LXSourceManager: ObservableObject {
             await MainActor.run { lastError = "写入失败：\(error.localizedDescription)" }
             return false
         }
-        await engine.loadScript(trimmed, key: update.key)
-        await engine.waitForInit(timeout: 1.0)
+        await sharedEngine.loadScript(trimmed, key: update.key)
+        await sharedEngine.waitForInit(timeout: 1.0)
         var meta = LXSourceEngine.parseMeta(trimmed, key: update.key)
         meta.remoteURL = update.remoteURL
         manifest[update.key] = ManifestEntry(remoteURL: update.remoteURL, importedAt: Date(), version: meta.version)
@@ -521,7 +521,8 @@ final class LXSourceManager: ObservableObject {
             let sourceStart = Date()
             let sourceDeadline = min(hardDeadline, sourceStart.addingTimeInterval(perSource))
             let outcome = await resolveWithSource(meta, track: track, quality: quality,
-                                                  deadline: sourceDeadline, tag: "音源")
+                                                  deadline: sourceDeadline, tag: "音源",
+                                                  engine: sharedEngine)
             if let hit = outcome.hit {
                 successScore[key, default: 0] += 1
                 return hit
@@ -539,7 +540,9 @@ final class LXSourceManager: ObservableObject {
     /// 5 秒测试只试到 3 个；播放时 8 秒只试到 4 个。改成并发后 9 个平台能在 4 秒内试完。
     /// 并发是安全的：所有 JS 执行仍串行在 engine 的队列上，网络请求本身是异步的。
     private func resolveWithSource(_ meta: LXSourceMeta, track: Track, quality: String,
-                                   deadline: Date, tag: String) async -> (hit: LXResolvedURL?, diag: String) {
+                                   deadline: Date, tag: String,
+                                   engine: LXSourceEngine,
+                                   ignoreCooldown: Bool = false) async -> (hit: LXResolvedURL?, diag: String) {
         let diag = PlaybackDiagnostics.shared
         let key = meta.key
         await engine.loadScript(meta.rawScript, key: key)
@@ -563,8 +566,8 @@ final class LXSourceManager: ObservableObject {
         }()
         let ladder = quality == fallbackQuality ? [quality] : [quality, fallbackQuality]
 
-        // 冷却中的平台不参与本次并发
-        let candidates = platforms.filter { !inCooldown(key, $0) }
+        // 冷却中的平台不参与本次并发；测试路径忽略冷却
+        let candidates = ignoreCooldown ? platforms : platforms.filter { !inCooldown(key, $0) }
         let cooled = platforms.count - candidates.count
         guard !candidates.isEmpty else {
             diag.log(tag, "⊘ \(meta.name) key=\(key) 全部平台在冷却中")
@@ -573,6 +576,7 @@ final class LXSourceManager: ObservableObject {
 
         var hit: LXResolvedURL?
         var errors: [String] = []
+        var failedPlatforms: [String] = []
         if cooled > 0 { errors.append("\(cooled) 个平台冷却中") }
 
         await withTaskGroup(of: PlatformAttempt.self) { group in
@@ -584,7 +588,7 @@ final class LXSourceManager: ObservableObject {
             while running < maxConcurrent, let platform = pending.next() {
                 group.addTask { [self] in
                     await attemptPlatform(meta, platform: platform, track: track,
-                                          ladder: ladder, deadline: deadline)
+                                          ladder: ladder, deadline: deadline, engine: engine)
                 }
                 running += 1
             }
@@ -599,13 +603,23 @@ final class LXSourceManager: ObservableObject {
                 if !attempt.error.isEmpty {
                     errors.append("\(attempt.platform): \(attempt.error)")
                 }
+                failedPlatforms.append(attempt.platform)
                 if let platform = pending.next() {
                     group.addTask { [self] in
                         await attemptPlatform(meta, platform: platform, track: track,
-                                              ladder: ladder, deadline: deadline)
+                                              ladder: ladder, deadline: deadline, engine: engine)
                     }
                     running += 1
                 }
+            }
+        }
+
+        // 播放路径记录冷却：同一个坏平台 1 分钟内不再重试，否则每首歌都要白等 3 秒。
+        // 测试路径不记录，否则一次测试就把后面所有平台判死。
+        if !ignoreCooldown {
+            let now = Date()
+            for platform in failedPlatforms {
+                failedSlots[slot(key, platform)] = now
             }
         }
 
@@ -634,7 +648,8 @@ final class LXSourceManager: ObservableObject {
     }
 
     private func attemptPlatform(_ meta: LXSourceMeta, platform: String, track: Track,
-                                 ladder: [String], deadline: Date) async -> PlatformAttempt {
+                                 ladder: [String], deadline: Date,
+                                 engine: LXSourceEngine) async -> PlatformAttempt {
         var lastError = ""
         for q in ladder {
             guard Date() < deadline else { break }
@@ -807,7 +822,7 @@ final class LXSourceManager: ObservableObject {
     // MARK: - 测试
 
     /// 单个音质的测试结果（quality 为官方档位 key，显示用 displayName）。
-    struct QualityResult: Identifiable {
+    struct QualityResult: Identifiable, Sendable {
         let id = UUID()
         let quality: String
         var displayName: String { AudioQuality(rawValue: quality)?.displayName ?? quality }
@@ -817,7 +832,7 @@ final class LXSourceManager: ObservableObject {
     }
 
     /// 音源可用性测试结果。
-    struct TestResult: Identifiable {
+    struct TestResult: Identifiable, Sendable {
         let id = UUID()
         let key: String
         let name: String
@@ -891,7 +906,9 @@ final class LXSourceManager: ObservableObject {
     ///   - timeout: 单档音质的整体预算秒数（用户可调 3~20）。
     ///   - qualities: 要测试的官方音质档位 key 列表（用户可只选一档）。
     func testSource(_ key: String, timeout: TimeInterval = 8,
-                    qualities: [String]? = nil) async -> TestResult {
+                    qualities: [String]? = nil,
+                    engine: LXSourceEngine? = nil) async -> TestResult {
+        let eng = engine ?? sharedEngine
         let testQualities = qualities ?? Self.testQualities
         guard let meta = sources.first(where: { $0.key == key }) else {
             return TestResult(key: key, name: key, ok: false, elapsed: 0,
@@ -900,10 +917,9 @@ final class LXSourceManager: ObservableObject {
         let start = Date()
         let diag = PlaybackDiagnostics.shared
         diag.log("测试", "开始测试音源 \(meta.name) key=\(key)")
-        failedSlots.removeAll()   // 测试必须忽略播放留下的冷却，否则会把可用音源判死
-        await engine.loadScript(meta.rawScript, key: key)
-        let reported = await engine.waitForInit(timeout: 2.0)
-        let platforms = orderedPlatforms(reported.isEmpty ? engine.availableSources() : reported)
+        await eng.loadScript(meta.rawScript, key: key)
+        let reported = await eng.waitForInit(timeout: 2.0)
+        let platforms = orderedPlatforms(reported.isEmpty ? eng.availableSources() : reported)
         diag.log("测试", "\(meta.name) 上报平台 \(platforms.count) 个\(platforms.isEmpty ? "" : ": " + platforms.joined(separator: ","))")
 
         var qualityResults: [QualityResult] = []
@@ -925,7 +941,8 @@ final class LXSourceManager: ObservableObject {
                 let probeDeadline = min(deadline, Date().addingTimeInterval(max(2, share)))
                 let outcome = await resolveWithSource(meta, track: probeTrack(probe),
                                                       quality: lxQ, deadline: probeDeadline,
-                                                      tag: "测试")
+                                                      tag: "测试", engine: eng,
+                                                      ignoreCooldown: true)
                 if let r = outcome.hit { hit = r; break }
                 if !outcome.diag.isEmpty { lastDiag = outcome.diag }
             }
@@ -964,6 +981,44 @@ final class LXSourceManager: ObservableObject {
         // 立即缓存到管理器，设置页列表可实时显示延迟与音质。
         await MainActor.run { self.testCache[key] = result }
         return result
+    }
+
+    /// 并发测试全部音源。每个音源一个独立 LXSourceEngine（独立 JSContext），
+    /// 互不干扰；跑完立刻 releaseContext 还内存。
+    /// 旧的串行测试：19 个音源 × 8 秒 ≈ 2.5 分钟，且一个卡住拖死整轮。
+    func testAllConcurrently(timeout: TimeInterval = 8,
+                             qualities: [String]? = nil,
+                             maxConcurrent: Int = 3) async -> [TestResult] {
+        let metas = orderedSources
+        guard !metas.isEmpty else { return [] }
+        var results: [TestResult] = []
+        await withTaskGroup(of: TestResult.self) { group in
+            var iterator = metas.makeIterator()
+            var running = 0
+            while running < maxConcurrent, let meta = iterator.next() {
+                group.addTask { [self] in
+                    let eng = LXSourceEngine()
+                    let r = await testSource(meta.key, timeout: timeout,
+                                             qualities: qualities, engine: eng)
+                    eng.releaseContext()
+                    return r
+                }
+                running += 1
+            }
+            for await result in group {
+                results.append(result)
+                if let meta = iterator.next() {
+                    group.addTask { [self] in
+                        let eng = LXSourceEngine()
+                        let r = await testSource(meta.key, timeout: timeout,
+                                                 qualities: qualities, engine: eng)
+                        eng.releaseContext()
+                        return r
+                    }
+                }
+            }
+        }
+        return results
     }
 
     /// 各音源 support 的 quality 名称可能不同，这里统一映射 kumone 音质到 LX 音质。

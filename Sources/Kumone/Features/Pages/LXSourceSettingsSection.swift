@@ -454,18 +454,14 @@ struct LXSourceSettingsSection: View {
 
     private func testAll() async {
         await MainActor.run { isTestingAll = true }
-        var results: [LXSourceManager.TestResult] = []
-        // 全部测试只跑第一档音质：目的是排序与筛掉坏源，五档细测留给单个音源。
-        // 17 个音源 × 5 档 × 8 秒 = 11 分钟，没人会等。
         // 用「当前播放音质」测，而不是固定第一档：
         // 音源在不同档位的行为完全不同（酷我 128k 返 410 死链、320k 返 ogg、flac 正常）。
         let quickQualities = [SettingsManager.shared.audioQuality.rawValue]
-        // 全部测试给 8 秒上限：19 个音源 × 12 秒要接近 4 分钟，没必要。
+        // 并发 3 个音源、每个独立 JSContext：19 个音源从 2.5 分钟压到 40 秒左右。
         let quickTimeout = min(TimeInterval(testTimeout), 8)
-        for source in manager.orderedSources {
-            results.append(await manager.testSource(source.key, timeout: quickTimeout,
-                                                    qualities: quickQualities))
-        }
+        let results = await manager.testAllConcurrently(timeout: quickTimeout,
+                                                        qualities: quickQualities,
+                                                        maxConcurrent: 3)
         await MainActor.run {
             isTestingAll = false
             // 应用结果：成功且快的排前面

@@ -195,7 +195,7 @@ final class LXSourceEngine {
             }
 
             guard let url = URL(string: urlString) else {
-                self.safeCall(callback, ["网络地址错误", NSNull(), NSNull()])
+                self.safeCall(callback, ["网络地址错误", NSNull(), NSNull()], generation: shimGen)
                 return JSValue(object: cancelFn, in: ctx)!
             }
             let opts = optionsValue?.toDictionary() ?? [:]
@@ -259,9 +259,12 @@ final class LXSourceEngine {
 
             task = self.session.dataTask(with: req) { data, response, error in
                 self.queue.async {
+                    // 脚本已切换：旧 context 可能已释放，回调不能再碰任何 JSValue
+                    guard self.shimGeneration == shimGen else { return }
                     guard !aborted else { return }
                     if let error {
-                        self.safeCall(callback, [error.localizedDescription, NSNull(), NSNull()])
+                        self.safeCall(callback, [error.localizedDescription, NSNull(), NSNull()],
+                                      generation: shimGen)
                         return
                     }
                     let http = response as? HTTPURLResponse
@@ -283,7 +286,7 @@ final class LXSourceEngine {
                         "body": bodyValue,
                         "url": response?.url?.absoluteString ?? urlString,
                     ]
-                    self.safeCall(callback, [NSNull(), resp, bodyValue])
+                    self.safeCall(callback, [NSNull(), resp, bodyValue], generation: shimGen)
                 }
             }
             task?.resume()
@@ -346,6 +349,8 @@ final class LXSourceEngine {
             let id = self.timerCounter
             let work = DispatchWorkItem {
                 self.queue.async {
+                    // 已被 clearTimeout / 切脚本清理，或代次已变：不能再调用旧 JSValue
+                    guard self.timers[id] != nil, self.shimGeneration == shimGen else { return }
                     fn?.call(withArguments: nil)
                     self.timers.removeValue(forKey: id)
                 }
@@ -508,9 +513,14 @@ final class LXSourceEngine {
     }
 
     /// 回调安全调用：统一切到 JS 队列执行。
-    private func safeCall(_ callback: JSValue?, _ args: [Any]) {
+    /// 必须校验代次：脚本已切换时旧 JSContext 可能已释放，
+    /// 再对旧 JSValue 调 call 会直接 EXC_BAD_ACCESS。
+    private func safeCall(_ callback: JSValue?, _ args: [Any], generation: Int) {
         guard let callback else { return }
-        queue.async { callback.call(withArguments: args) }
+        queue.async {
+            guard self.shimGeneration == generation else { return }
+            callback.call(withArguments: args)
+        }
     }
 
     // MARK: - 脚本管理
@@ -556,6 +566,28 @@ final class LXSourceEngine {
                                       : "已加载，平台: \(plats.joined(separator: ","))")
                 cont.resume()
             }
+        }
+    }
+
+    /// 主动释放 JSContext（测试用的临时 engine 用完调用）。
+    /// 只清引用不会立刻还内存，必须断环 + 强制 GC，否则并发测试 19 个音源会把内存打爆。
+    func releaseContext() {
+        queue.sync {
+            timers.values.forEach { $0.cancel() }
+            timers.removeAll()
+            requestHandlers.removeAll()
+            lxValue = nil
+            if let old = context {
+                old.setObject(nil as Any?, forKeyedSubscript: "lx" as NSString)
+                old.setObject(nil as Any?, forKeyedSubscript: "console" as NSString)
+                JSGarbageCollect(old.jsGlobalContextRef)
+            }
+            context = nil
+            capabilities.removeAll()
+            platformQualitys.removeAll()
+            platformOrder.removeAll()
+            loadedKey = nil
+            loadedHash = nil
         }
     }
 
@@ -645,13 +677,16 @@ final class LXSourceEngine {
                     cont.resume(returning: result)
                 }
 
+                let gen = self.shimGeneration
                 let then = promise.objectForKeyedSubscript("then" as NSString)
                 // Promise 的 then 是 JS 函数，作为 JSValue 时 isObject 为 true。
                 if then != nil, then?.isNull != true, then?.isUndefined != true {
                     let onFulfilled: @convention(block) (JSValue?) -> Void = { [weak self] value in
                         guard let self else { return }
-                        let text = value?.toString() ?? ""
+                        // JSValue 的读写必须在 engine 队列上，且先确认脚本没被换掉
                         self.queue.async {
+                            guard self.shimGeneration == gen else { finish(nil); return }
+                            let text = value?.toString() ?? ""
                             guard let url = URL(string: text), url.scheme?.hasPrefix("http") == true else {
                                 finish(nil)
                                 return
@@ -660,21 +695,24 @@ final class LXSourceEngine {
                         }
                     }
                     let onRejected: @convention(block) (JSValue?) -> Void = { [weak self] value in
-                        // 脚本常 throw new Error() 不带 message，toString() 只有 "Error"。
-                        // 取 message + stack 首行，诊断才有信息量。
-                        let message = value?.objectForKeyedSubscript("message")?.toString() ?? ""
-                        let stack = value?.objectForKeyedSubscript("stack")?.toString() ?? ""
-                        let raw = value?.toString() ?? "未知错误"
-                        let detail: String
-                        if !message.isEmpty {
-                            detail = message
-                        } else if let first = stack.split(separator: "\n").first, !first.isEmpty {
-                            detail = String(first).prefix(120).description
-                        } else {
-                            detail = raw
+                        guard let self else { return }
+                        self.queue.async {
+                            guard self.shimGeneration == gen else { finish(nil); return }
+                            // 脚本常 throw new Error() 不带 message，toString() 只有 "Error"。
+                            let message = value?.objectForKeyedSubscript("message")?.toString() ?? ""
+                            let stack = value?.objectForKeyedSubscript("stack")?.toString() ?? ""
+                            let raw = value?.toString() ?? "未知错误"
+                            let detail: String
+                            if !message.isEmpty {
+                                detail = message
+                            } else if let first = stack.split(separator: "\n").first, !first.isEmpty {
+                                detail = String(first).prefix(120).description
+                            } else {
+                                detail = raw
+                            }
+                            self.lastDiagnostic = "[\(platform)] \(detail)"
+                            finish(nil)
                         }
-                        self?.queue.async { self?.lastDiagnostic = "[\(platform)] \(detail)" }
-                        finish(nil)
                     }
                     promise.invokeMethod("then", withArguments: [
                         JSValue(object: onFulfilled, in: ctx)!,
@@ -733,18 +771,24 @@ final class LXSourceEngine {
                     finished = true
                     cont.resume(returning: result)
                 }
+                let gen = self.shimGeneration
                 let then = promise.objectForKeyedSubscript("then" as NSString)
                 if then != nil, then?.isNull != true, then?.isUndefined != true {
                     let onFulfilled: @convention(block) (JSValue?) -> Void = { [weak self] value in
                         guard let self else { return }
-                        let raw = value?.toArray() ?? []
-                        let list = raw.compactMap { $0 as? [String: Any] }
-                        self.queue.async { finish(list) }
+                        self.queue.async {
+                            guard self.shimGeneration == gen else { finish([]); return }
+                            let raw = value?.toArray() ?? []
+                            finish(raw.compactMap { $0 as? [String: Any] })
+                        }
                     }
                     let onRejected: @convention(block) (JSValue?) -> Void = { [weak self] value in
-                        let msg = value?.toString() ?? "失败"
-                        self?.queue.async { self?.lastDiagnostic = "[search:\(platform)] \(msg)" }
-                        finish([])
+                        guard let self else { return }
+                        self.queue.async {
+                            guard self.shimGeneration == gen else { finish([]); return }
+                            self.lastDiagnostic = "[search:\(platform)] \(value?.toString() ?? "失败")"
+                            finish([])
+                        }
                     }
                     promise.invokeMethod("then", withArguments: [
                         JSValue(object: onFulfilled, in: ctx)!,

@@ -2,6 +2,25 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.3.3 - 2026-12-08
+
+修 0.3.2 仍闪退（日志停在「长青 上报平台 5 个」），并让音源测试并发。
+
+### 闪退：JSValue 跨脚本生命周期
+0.3.2 只给 `request`/`send`/`on` 的**入口**加了代次检查，异步出口漏了三处：
+- `URLSession` 完成回调仍会 `safeCall(callback, ...)`，callback 属于已释放的旧 JSContext → `EXC_BAD_ACCESS`
+- `setTimeout` 的 `DispatchWorkItem` 被 cancel 后仍会执行，`fn` 是旧 context 的 JSValue
+- Promise 的 `then` 回调里 `value.toString()` 在 engine 队列外执行
+
+现在 `safeCall` 强制传代次，request completion / timer / then 全部先校验 `shimGeneration`。
+
+### 并发测试
+- 新增 `testAllConcurrently`：每个音源一个独立 `LXSourceEngine`（独立 JSContext），并发 3 个
+- 跑完 `releaseContext()` 立即断环 + GC，避免并发把内存打爆
+- 19 个音源从串行 2.5 分钟压到 40 秒左右
+- 测试路径 `ignoreCooldown: true`，不会因为前面的失败把后面的平台判死
+- 播放路径恢复失败冷却（0.3.1 并发改造时漏了写入）
+
 ## 0.3.2 - 2026-12-08
 
 修测试中途闪退，并把宿主协议剩下 5 处与官方 preload 的差异补齐。
