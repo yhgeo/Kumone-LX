@@ -956,6 +956,18 @@ final class LXSourceManager: ObservableObject {
         await MainActor.run { self.testCache[key] = result }
         return result
     }
+
+    /// 各音源 support 的 quality 名称可能不同，这里统一映射 kumone 音质到 LX 音质。
+    static func lxQuality(for audioQuality: String) -> String {
+        switch audioQuality.lowercased() {
+        case "hires", "hr", "flac24bit": return "flac24bit"
+        case "lossless", "sq", "flac": return "flac"
+        // 官方五档与 lx 音质对齐：标准→128k，较高/极高→320k。
+        case "standard", "128k": return "128k"
+        case "higher", "high", "exhigh", "h", "320k": return "320k"
+        default: return "320k"
+        }
+    }
 }
 
 // MARK: - 测试探针构造
