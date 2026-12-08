@@ -25,11 +25,11 @@ struct LXSourceSettingsSection: View {
     @State private var updateMessage: String?
     @State private var showUpdateMessage = false
     /// 测试参数：单档超时秒数、测试音质集合（可多选）。
-    @AppStorage("lx.testTimeout") private var testTimeout = 8
+    @AppStorage("lx.testTimeoutV2") private var testTimeout = 12
     @AppStorage("lx.testQualities") private var testQualityRaw = ""
     /// 播放解析预算：每个音源最多等多久、整首歌最多等多久。
-    @AppStorage("lx.playTimeout") private var playTimeout = 8
-    @AppStorage("lx.totalTimeout") private var totalTimeout = 20
+    @AppStorage("lx.playTimeoutV2") private var playTimeout = 8
+    @AppStorage("lx.totalTimeoutV2") private var totalTimeout = 30
     @AppStorage("lx.skipTrialPlayback") private var skipTrial = false
     private var selectedQualities: [String] {
         let all = AudioQuality.allCases.map(\.rawValue)
@@ -41,6 +41,26 @@ struct LXSourceSettingsSection: View {
 
     var body: some View {
         Section {
+            // 顶部工具条：数量 + 检查更新。放在列表最上面，不用往下翻。
+            HStack(spacing: 8) {
+                Text("已导入 \(manager.sources.count) 个 · 启用 \(manager.enabledKeys.count) 个")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    Task { await checkUpdates() }
+                } label: {
+                    if checkingUpdates {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(checkingUpdates)
+            }
+
             ForEach(manager.orderedSources) { source in
                 HStack(spacing: 10) {
                     Toggle(isOn: Binding(
@@ -161,7 +181,7 @@ struct LXSourceSettingsSection: View {
                     HStack {
                         Text("整首歌总预算").font(.caption)
                         Spacer()
-                        Stepper("\(totalTimeout) 秒", value: $totalTimeout, in: 5...60)
+                        Stepper("\(totalTimeout) 秒", value: $totalTimeout, in: 10...60)
                             .font(.caption)
                     }
                     Toggle(isOn: $skipTrial) {
@@ -173,17 +193,6 @@ struct LXSourceSettingsSection: View {
                     }
                 }
                 .padding(.vertical, 4)
-
-                Button {
-                    Task { await checkUpdates() }
-                } label: {
-                    if checkingUpdates {
-                        ProgressView("检查更新中…")
-                    } else {
-                        Label("检查音源更新", systemImage: "arrow.triangle.2.circlepath")
-                    }
-                }
-                .disabled(checkingUpdates)
 
                 Button {
                     Task { await testAll() }
@@ -448,9 +457,13 @@ struct LXSourceSettingsSection: View {
         var results: [LXSourceManager.TestResult] = []
         // 全部测试只跑第一档音质：目的是排序与筛掉坏源，五档细测留给单个音源。
         // 17 个音源 × 5 档 × 8 秒 = 11 分钟，没人会等。
-        let quickQualities = Array(selectedQualities.prefix(1))
+        // 用「当前播放音质」测，而不是固定第一档：
+        // 音源在不同档位的行为完全不同（酷我 128k 返 410 死链、320k 返 ogg、flac 正常）。
+        let quickQualities = [SettingsManager.shared.audioQuality.rawValue]
+        // 全部测试给 8 秒上限：19 个音源 × 12 秒要接近 4 分钟，没必要。
+        let quickTimeout = min(TimeInterval(testTimeout), 8)
         for source in manager.orderedSources {
-            results.append(await manager.testSource(source.key, timeout: TimeInterval(testTimeout),
+            results.append(await manager.testSource(source.key, timeout: quickTimeout,
                                                     qualities: quickQualities))
         }
         await MainActor.run {

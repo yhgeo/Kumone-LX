@@ -22,7 +22,7 @@ import os.log
 //   6. 平台按官方白名单顺序遍历，不再 sorted() 让 kg 排第一白白耗时。
 
 /// 一个已导入的音源脚本的元信息（来自文件头注释 @name/@version 等）。
-struct LXSourceMeta: Codable, Hashable, Identifiable {
+struct LXSourceMeta: Codable, Hashable, Identifiable, Sendable {
     var id: String { key }
     let key: String
     let name: String
@@ -35,7 +35,7 @@ struct LXSourceMeta: Codable, Hashable, Identifiable {
 }
 
 /// 音源解析结果。
-struct LXResolvedURL {
+struct LXResolvedURL: Sendable {
     let url: URL
     /// 命中的平台（kw/mg/wy 等），用于诊断与缓存标识。
     let sourceName: String
@@ -110,7 +110,13 @@ final class LXSourceEngine {
         cfg.httpAdditionalHeaders = [
             "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15"
         ]
-        self.session = URLSession(configuration: cfg)
+        // 音源 API 大量使用自签证书 / 不完整证书链 / 老 TLS。
+        // 默认 URLSession 会直接报「SSL错误，无法建立安全连接」，日志里
+        // ikun、jiexiang、xinghai 全是这个死法。这里接受 serverTrust，
+        // 只用于取公开音频地址，不涉及账号凭据。
+        self.session = URLSession(configuration: cfg,
+                                  delegate: LXTrustDelegate(),
+                                  delegateQueue: nil)
     }
 
     // MARK: - 宿主 shim
@@ -533,6 +539,7 @@ final class LXSourceEngine {
             queue.async {
                 guard let ctx = self.context,
                       let handler = self.requestHandlers[platform] ?? self.requestHandlers[".__pending__"] else {
+                    self.lastDiagnostic = "[\(platform)] 脚本未注册该平台的 request handler"
                     cont.resume(returning: nil)
                     return
                 }
@@ -547,6 +554,7 @@ final class LXSourceEngine {
                 let thisArg = self.lxValue ?? JSValue(undefinedIn: ctx)!
                 guard let promise = handler.invokeMethod("call", withArguments: [thisArg,
                                                  JSValue(object: payload, in: ctx)!]) else {
+                    self.lastDiagnostic = "[\(platform)] handler 调用失败（不是函数？）"
                     cont.resume(returning: nil)
                     return
                 }
@@ -586,6 +594,9 @@ final class LXSourceEngine {
                     if let url = URL(string: text), url.scheme?.hasPrefix("http") == true {
                         finish(LXResolvedURL(url: url, sourceName: platform))
                     } else {
+                        self.queue.async {
+                            self.lastDiagnostic = "[\(platform)] 返回值不是 http 地址: \(text.prefix(80))"
+                        }
                         finish(nil)
                     }
                 }
@@ -775,5 +786,24 @@ extension Track {
             "duration": seconds,
         ]
         return info
+    }
+}
+
+
+// MARK: - 宽松 TLS（音源 API 专用）
+
+/// 音源接口大量使用自签证书、不完整证书链或老 TLS 版本。
+/// 默认 URLSession 会直接失败（诊断里表现为「SSL错误，无法建立安全连接」），
+/// 这里接受 serverTrust。只用于解析公开音频地址，不承载账号凭据。
+final class LXTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(_ session: URLSession,
+                    didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
     }
 }

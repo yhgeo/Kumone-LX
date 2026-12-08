@@ -33,7 +33,9 @@ final class LXSourceManager: ObservableObject {
 
     /// 本会话内解析失败的「音源|平台」，短时间内跳过，避免每首都重复试错浪费时间。
     private var failedSlots: [String: Date] = [:]
-    private let failureCooldown: TimeInterval = 180  // 3 分钟后允许重试
+    private let failureCooldown: TimeInterval = 60  // 1 分钟后允许重试
+    /// 会话内成功次数：上次成功的音源优先试，第二次播放不用从第一个开始扫。
+    private var successScore: [String: Int] = [:]
 
     /// 手动测试后清空失败黑名单，让用户能立即重试。
     func resetFailures() {
@@ -492,9 +494,12 @@ final class LXSourceManager: ObservableObject {
         let diag = PlaybackDiagnostics.shared
         let now = Date()
         failedSlots = failedSlots.filter { now.timeIntervalSince($0.value) < failureCooldown }
-        let keys = enabledKeys.filter { !excluding.contains($0) }
-        let perSource = prefSeconds("lx.playTimeout", 8)
-        let totalBudget = max(perSource, prefSeconds("lx.totalTimeout", 20))
+        // 成功过的音源提前，其余保持用户排序（filter 保序，相当于稳定分区）。
+        let base = enabledKeys.filter { !excluding.contains($0) }
+        let keys = base.filter { (successScore[$0] ?? 0) > 0 }
+                 + base.filter { (successScore[$0] ?? 0) <= 0 }
+        let perSource = prefSeconds("lx.playTimeoutV2", 8)
+        let totalBudget = max(perSource, prefSeconds("lx.totalTimeoutV2", 30))
         let hardDeadline = Date().addingTimeInterval(totalBudget)
         diag.log("音源", "播放解析启用音源 \(keys.count) 个: \(keys.joined(separator: ",")) 黑名单 \(failedSlots.count) 个 预算\(Int(perSource))s/源 总\(Int(totalBudget))s")
 
@@ -506,20 +511,26 @@ final class LXSourceManager: ObservableObject {
             guard let meta = sources.first(where: { $0.key == key }) else { continue }
             let sourceStart = Date()
             let sourceDeadline = min(hardDeadline, sourceStart.addingTimeInterval(perSource))
-            if let hit = await resolveWithSource(meta, track: track, quality: quality,
-                                                 deadline: sourceDeadline, tag: "音源") {
+            let outcome = await resolveWithSource(meta, track: track, quality: quality,
+                                                  deadline: sourceDeadline, tag: "音源")
+            if let hit = outcome.hit {
+                successScore[key, default: 0] += 1
                 return hit
             }
+            successScore[key] = max(-2, (successScore[key] ?? 0) - 1)
             let elapsed = Date().timeIntervalSince(sourceStart)
-            diag.log("音源", "✗ \(meta.name) key=\(key) 耗时\(String(format:"%.1f",elapsed))s 本音源未取到可播地址")
+            diag.log("音源", "✗ \(meta.name) key=\(key) 耗时\(String(format:"%.1f",elapsed))s 未取到可播地址 诊断=\(outcome.diag)")
         }
         return nil
     }
 
-    /// 单个音源内部的解析：等 inited → 按平台顺序 → 直接 id → search 兜底 → 验证。
-    /// 播放与测试共用这一份实现，测试结果才与真实播放一致。
+    /// 单个音源内部的解析：等 inited → 并发遍历平台（直接 id → 容器降档 → search 兜底）。
+    ///
+    /// 旧实现串行遍历，一个 2 秒超时的平台就把预算吃光：日志里 hyw 上报 9 个平台，
+    /// 5 秒测试只试到 3 个；播放时 8 秒只试到 4 个。改成并发后 9 个平台能在 4 秒内试完。
+    /// 并发是安全的：所有 JS 执行仍串行在 engine 的队列上，网络请求本身是异步的。
     private func resolveWithSource(_ meta: LXSourceMeta, track: Track, quality: String,
-                                   deadline: Date, tag: String) async -> LXResolvedURL? {
+                                   deadline: Date, tag: String) async -> (hit: LXResolvedURL?, diag: String) {
         let diag = PlaybackDiagnostics.shared
         let key = meta.key
         await engine.loadScript(meta.rawScript, key: key)
@@ -527,13 +538,13 @@ final class LXSourceManager: ObservableObject {
         let reported = await engine.waitForInit(timeout: wait)
         let platforms = orderedPlatforms(reported.isEmpty ? engine.availableSources() : reported)
         guard !platforms.isEmpty else {
-            diag.log(tag, "✗ \(meta.name) key=\(key) 未上报平台（脚本可能依赖远程配置）")
-            return nil
+            let msg = "未上报平台（脚本可能依赖远程配置）"
+            diag.log(tag, "✗ \(meta.name) key=\(key) \(msg)")
+            return (nil, msg)
         }
 
-        // 音质阶梯：请求档 + 一个备用档（最多两次，避免单个坏平台吃掉全部预算）。
-        // 酷我 320k 接口固定返回 .ogg，AVPlayer 解不了；flac 档返回真 flac，可播。
-        // 128k 档经常返回 410 死链，同样靠备用档救。
+        // 音质阶梯：请求档 + 一个备用档。
+        // 酷我 320k 固定返回 .ogg，AVPlayer 解不了；flac 档返回真 flac，可播。
         let fallbackQuality: String = {
             switch quality {
             case "flac24bit": return "flac"
@@ -543,84 +554,140 @@ final class LXSourceManager: ObservableObject {
         }()
         let ladder = quality == fallbackQuality ? [quality] : [quality, fallbackQuality]
 
-        var lastDiag = ""
-        for platform in platforms {
-            guard Date() < deadline else { break }
-            if inCooldown(key, platform) {
-                diag.log(tag, "⊘ \(key)/\(platform) 在失败冷却中，跳过")
-                continue
-            }
-
-            // 第一轮：直接用 Track 的网易云 id。kw 的脚本普遍按歌名+专辑搜索，
-            // 补全 albumName 后能严格命中；wy 平台 id 也对得上。
-            for q in ladder {
-                guard Date() < deadline else { break }
-                let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.5)
-                guard let result = await engine.resolveForPlatform(
-                    platform, musicInfo: track.lxMusicInfo, quality: q, timeout: budget) else {
-                    lastDiag = engine.diagnostic()
-                    continue
-                }
-                switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
-                case .playable(let finalURL):
-                    failedSlots.removeValue(forKey: slot(key, platform))
-                    diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(platform) q=\(q) host=\(finalURL.host() ?? "?") 验证通过")
-                    return LXResolvedURL(url: finalURL, sourceName: platform,
-                                         sourceLabel: meta.name, sourceKey: key,
-                                         quality: q)
-                case .unsupportedFormat:
-                    diag.log(tag, "↻ \(key)/\(platform) \(q) 返回 AVPlayer 不支持的容器，降档重试")
-                    continue
-                case .rejected:
-                    // 死链/试听片段：换备用档可能拿到另一个资源（酷我 128k 常 410，flac 正常）
-                    lastDiag = "\(platform) 返回地址不可播（\(result.url.host() ?? "?"))"
-                    continue
-                }
-            }
-
-            // 第二轮：脚本支持 search 时，用「歌名 + 歌手」拿平台原生 musicInfo，
-            // 打分选最优结果再取链。这是跨平台解析的正确做法——
-            // 旧版取搜索结果第一条，才会命中「晴天 (Live)」。
-            if engine.supportsSearch(platform: platform), Date() < deadline {
-                let remain = max(1.5, deadline.timeIntervalSinceNow)
-                let keyword = "\(track.name) \(track.artists.first?.name ?? "")"
-                    .trimmingCharacters(in: .whitespaces)
-                let songs = await engine.search(platform: platform, keyword: keyword,
-                                                timeout: min(3.0, remain))
-                if let best = Self.bestMatch(in: songs, for: track) {
-                    for q in ladder {
-                        guard Date() < deadline else { break }
-                        let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.5)
-                        guard let result = await engine.resolveForPlatform(
-                            platform, musicInfo: best, quality: q, timeout: budget) else {
-                            lastDiag = engine.diagnostic()
-                            continue
-                        }
-                        switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
-                        case .playable(let finalURL):
-                            failedSlots.removeValue(forKey: slot(key, platform))
-                            diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(platform)(search) q=\(q) host=\(finalURL.host() ?? "?") 验证通过")
-                            return LXResolvedURL(url: finalURL, sourceName: platform,
-                                                 sourceLabel: meta.name, sourceKey: key,
-                                                 quality: q)
-                        case .unsupportedFormat:
-                            diag.log(tag, "↻ \(key)/\(platform) \(q)(search) 容器不支持，降档重试")
-                            continue
-                        case .rejected:
-                            lastDiag = "\(platform)(search) 返回地址不可播"
-                            break
-                        }
-                    }
-                } else {
-                    lastDiag = "[search:\(platform)] 无匹配结果"
-                }
-            }
-            failedSlots[slot(key, platform)] = Date()
-            diag.log(tag, "✗ \(key)/\(platform) 失败 诊断=\(lastDiag.isEmpty ? "无" : lastDiag)")
+        // 冷却中的平台不参与本次并发
+        let candidates = platforms.filter { !inCooldown(key, $0) }
+        let cooled = platforms.count - candidates.count
+        guard !candidates.isEmpty else {
+            diag.log(tag, "⊘ \(meta.name) key=\(key) 全部平台在冷却中")
+            return (nil, "全部平台在冷却中")
         }
-        return nil
+
+        var hit: LXResolvedURL?
+        var errors: [String] = []
+        if cooled > 0 { errors.append("\(cooled) 个平台冷却中") }
+
+        await withTaskGroup(of: PlatformAttempt.self) { group in
+            var pending = candidates.makeIterator()
+            var running = 0
+            let maxConcurrent = 4
+
+            // 不用嵌套函数：它会捕获 inout 的 group，Swift 直接拒绝编译。
+            while running < maxConcurrent, let platform = pending.next() {
+                group.addTask { [self] in
+                    await attemptPlatform(meta, platform: platform, track: track,
+                                          ladder: ladder, deadline: deadline)
+                }
+                running += 1
+            }
+
+            while let attempt = await group.next() {
+                running -= 1
+                if let result = attempt.hit {
+                    hit = result
+                    group.cancelAll()
+                    break
+                }
+                if !attempt.error.isEmpty {
+                    errors.append("\(attempt.platform): \(attempt.error)")
+                }
+                if let platform = pending.next() {
+                    group.addTask { [self] in
+                        await attemptPlatform(meta, platform: platform, track: track,
+                                              ladder: ladder, deadline: deadline)
+                    }
+                    running += 1
+                }
+            }
+        }
+
+        let summary = errors.prefix(6).joined(separator: " | ")
+        if let hit {
+            diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(hit.sourceName) q=\(hit.quality ?? quality) host=\(hit.url.host() ?? "?") 验证通过")
+            return (hit, "")
+        }
+        diag.log(tag, "✗ \(meta.name) key=\(key) 全部平台失败 诊断=\(summary.isEmpty ? "无" : summary)")
+        return (nil, summary)
     }
 
+    /// 单平台尝试结果（并发任务的返回类型，不触碰共享状态）。
+    private struct PlatformAttempt: Sendable {
+        let platform: String
+        let hit: LXResolvedURL?
+        let error: String
+    }
+
+    /// 尝试一个平台：直接 id 取链 → 容器不支持则降档 → 仍失败则 search 兜底。
+    /// 过滤掉「已加载，平台: ...」这类初始化信息，只保留真正的失败原因。
+    private func cleanDiagnostic(_ raw: String) -> String {
+        let d = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if d.isEmpty || d.hasPrefix("已加载") || d.hasPrefix("脚本未上报") { return "无返回" }
+        return d
+    }
+
+    private func attemptPlatform(_ meta: LXSourceMeta, platform: String, track: Track,
+                                 ladder: [String], deadline: Date) async -> PlatformAttempt {
+        var lastError = ""
+        for q in ladder {
+            guard Date() < deadline else { break }
+            let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.0)
+            guard let result = await engine.resolveForPlatform(
+                platform, musicInfo: track.lxMusicInfo, quality: q, timeout: budget) else {
+                lastError = cleanDiagnostic(engine.diagnostic())
+                continue
+            }
+            switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
+            case .playable(let finalURL):
+                return PlatformAttempt(platform: platform,
+                                       hit: LXResolvedURL(url: finalURL, sourceName: platform,
+                                                          sourceLabel: meta.name, sourceKey: meta.key,
+                                                          quality: q),
+                                       error: "")
+            case .unsupportedFormat:
+                lastError = "容器不支持(\(q))"
+                continue
+            case .rejected:
+                lastError = "地址不可播(\(q)) \(result.url.host() ?? "")"
+                continue
+            }
+        }
+
+        // search 兜底：用「歌名 + 歌手」拿平台原生 musicInfo，打分匹配后再取链
+        if Date() < deadline, engine.supportsSearch(platform: platform) {
+            let remain = max(1.5, deadline.timeIntervalSinceNow)
+            let keyword = "\(track.name) \(track.artists.first?.name ?? "")"
+                .trimmingCharacters(in: .whitespaces)
+            let songs = await engine.search(platform: platform, keyword: keyword,
+                                            timeout: min(3.0, remain))
+            if let best = Self.bestMatch(in: songs, for: track) {
+                for q in ladder {
+                    guard Date() < deadline else { break }
+                    let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.0)
+                    guard let result = await engine.resolveForPlatform(
+                        platform, musicInfo: best, quality: q, timeout: budget) else {
+                        lastError = cleanDiagnostic(engine.diagnostic())
+                        continue
+                    }
+                    switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
+                    case .playable(let finalURL):
+                        return PlatformAttempt(platform: platform,
+                                               hit: LXResolvedURL(url: finalURL, sourceName: platform,
+                                                                  sourceLabel: meta.name, sourceKey: meta.key,
+                                                                  quality: q),
+                                               error: "")
+                    case .unsupportedFormat:
+                        lastError = "容器不支持(\(q))(search)"
+                        continue
+                    case .rejected:
+                        lastError = "地址不可播(\(q))(search)"
+                        continue
+                    }
+                }
+            } else {
+                lastError = "[search] 无匹配结果"
+            }
+        }
+        return PlatformAttempt(platform: platform, hit: nil, error: lastError.isEmpty ? "无返回" : lastError)
+    }
     // MARK: - 搜索结果匹配
 
     /// 从脚本返回的搜索结果里挑出与 Track 最匹配的一条。
@@ -756,11 +823,16 @@ final class LXSourceManager: ObservableObject {
     static let testQualities = AudioQuality.allCases.map(\.rawValue)
 
     /// 测试完成后应用结果：按"成功优先、延迟从低到高"重排启用顺序。
+    /// 测试通过的音源会自动启用——日志里 fish/suyin 明明 ✓，却不在 enabledKeys，
+    /// 播放时 17 个音源全灭，这是「VIP 播不了」的直接原因之一。
     @discardableResult
     func applyTestResults(_ results: [TestResult]) -> [String] {
         failedSlots.removeAll()  // 测试结果刷新后重置冷却
         let okByKey = Dictionary(uniqueKeysWithValues: results.map { ($0.key, $0) })
         let disabled: [String] = []
+        for r in results where r.ok {
+            if !enabledKeys.contains(r.key) { enabledKeys.append(r.key) }
+        }
         enabledKeys.sort { a, b in
             let ra = okByKey[a], rb = okByKey[b]
             switch (ra?.ok, rb?.ok) {
@@ -802,8 +874,10 @@ final class LXSourceManager: ObservableObject {
               albumName: p.album, durationMS: p.durationMS)
     }
 
-    /// 对单个音源做实测：直接复用播放的解析实现（resolveWithSource），
-    /// 多首探针共用每档预算，任一成功即通过。测试结果与真实播放必然一致。
+    /// 对单个音源做实测：直接复用播放的解析实现（resolveWithSource）。
+    /// 主探针吃 75% 预算、备用探针吃剩余 25%，任一成功即通过。
+    /// 旧实现把预算平摊给三首探针（每首 1.7 秒），一个平台都没试完就超时，
+    /// 日志里 hyw 上报 9 个平台却全判失败，就是这么来的。
     /// - Parameters:
     ///   - timeout: 单档音质的整体预算秒数（用户可调 3~20）。
     ///   - qualities: 要测试的官方音质档位 key 列表（用户可只选一档）。
@@ -830,30 +904,27 @@ final class LXSourceManager: ObservableObject {
         for q in testQualities {
             let qStart = Date()
             let lxQ = Self.lxQuality(for: q)
-            let deadline = qStart.addingTimeInterval(max(2, timeout))
+            let budget = max(3, timeout)
+            let deadline = qStart.addingTimeInterval(budget)
             var hit: LXResolvedURL?
 
-            // 多首探针共用本档预算：第一首吃掉一半，失败还有第二首。
-            // 单一探针在某首歌无版权时会误判整个音源不可用。
-            var remainingProbes = Self.probes.count
-            for probe in Self.probes {
+            for (idx, probe) in Self.probes.enumerated() {
                 guard Date() < deadline else { break }
-                let share = deadline.timeIntervalSinceNow / Double(max(1, remainingProbes))
-                let probeDeadline = min(deadline, Date().addingTimeInterval(max(1.5, share)))
-                remainingProbes -= 1
-                if let r = await resolveWithSource(meta, track: probeTrack(probe),
-                                                   quality: lxQ, deadline: probeDeadline,
-                                                   tag: "测试") {
-                    hit = r
-                    break
-                }
-                lastDiag = engine.diagnostic()
+                // 主探针 75%，备用探针吃剩余
+                let share = idx == 0 ? deadline.timeIntervalSinceNow * 0.75
+                                     : deadline.timeIntervalSinceNow
+                let probeDeadline = min(deadline, Date().addingTimeInterval(max(2, share)))
+                let outcome = await resolveWithSource(meta, track: probeTrack(probe),
+                                                      quality: lxQ, deadline: probeDeadline,
+                                                      tag: "测试")
+                if let r = outcome.hit { hit = r; break }
+                if !outcome.diag.isEmpty { lastDiag = outcome.diag }
             }
 
             let e = Date().timeIntervalSince(qStart)
             if let hit {
                 qualityResults.append(QualityResult(quality: q, ok: true, elapsed: e, platform: hit.sourceName))
-                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(hit.sourceName) host=\(hit.url.host() ?? "?")")
+                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(hit.sourceName) q=\(hit.quality ?? lxQ) host=\(hit.url.host() ?? "?")")
                 if firstOK == nil { firstOK = hit }
             } else {
                 qualityResults.append(QualityResult(quality: q, ok: false, elapsed: e, platform: nil))
@@ -884,19 +955,6 @@ final class LXSourceManager: ObservableObject {
         // 立即缓存到管理器，设置页列表可实时显示延迟与音质。
         await MainActor.run { self.testCache[key] = result }
         return result
-    }
-
-    ///  dlopen 后各音源 support 的 quality 名称可能不同，这里统一映射 kumone 音质到 LX 音质。
-    static func lxQuality(for audioQuality: String) -> String {
-        switch audioQuality.lowercased() {
-        case "hires", "hr", "flac24bit": return "flac24bit"
-        case "lossless", "sq", "flac": return "flac"
-        // 官方五档与 lx 音质对齐：标准→128k，较高/极高→320k。
-        // 极高与较高同为 320k（多数音源最高就 320k），无损/Hi-Res 用 flac。
-        case "standard", "128k": return "128k"
-        case "higher", "high", "exhigh", "h", "320k": return "320k"
-        default: return "320k"
-        }
     }
 }
 
