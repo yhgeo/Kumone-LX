@@ -95,6 +95,59 @@ play(tracks:) / togglePlayPause / advanceToNext
 
 **音质映射**（与官方五档对齐）：标准→128k、较高/极高→320k、无损→flac、Hi-Res→flac24bit。
 
+## 4b. 为什么 `Lx_Music_Decrypted.ipa` 能播，Kumone 不能（v0.3.0 根因）
+
+对照 `lx-ios-client/user-api-preload.js`（LX 官方 iOS 宿主）逐条比对，差异全部指向同一件事：
+**Kumone 把「跑脚本」当成一次性请求，LX 把它当成常驻运行时。**
+
+| 维度 | LX 客户端 | Kumone 旧实现 | 后果 |
+|---|---|---|---|
+| JSContext | 脚本常驻，只 evaluate 一次 | 每首歌重建 context + 重新 evaluate | 639KB 的 fish 脚本光解析就吃掉大半预算；脚本内部缓存全丢 |
+| inited | 等原生回调，异步脚本正常上报 | 固定等 300ms，播放路径完全不等 | 野草/grass 这类拉远程配置的脚本永远「上报平台 0 个」 |
+| musicInfo | 平台原生对象，含 songmid/hash/rid/albumName/interval | 只有网易云 id + 歌名 + 歌手 | grass 对 wy 也读 `songmid` → URL 里出现 `undefined`；suyin 拿不到 albumName 只能退到「仅歌名」 |
+| request | 支持 form / formData / binary | 只处理 body | jiexiang（3 处 form）、xinglan（1 处）POST 无 body，必然失败 |
+| 超时 | 脚本自带 8~30 秒，原生不掐 | 每个音源整体 2 秒 | 一次远程请求就要 2 秒以上，可用音源被大量误杀 |
+| 平台顺序 | 用户手选平台 | `sorted()` → kg 第一 | kg 最难出链，预算先被烧光 |
+| 容器 | 交给播放器，失败用户自己换源 | 只验 HTTP 200~206 | **酷我 320k 固定返回 `.ogg`，AVPlayer 解不了 → 验证通过却跳过** |
+
+### 实测证据（`lx-source-test/verify-v3.js`，同一音源同一首歌）
+
+`suyin.js` + 酷我通道 + 《晴天》：
+
+| musicInfo | 音质 | 搜索结果 | 返回 | 验证 |
+|---|---|---|---|---|
+| 旧（无 albumName） | 320k | 晴天周杰伦 | `M500...mp3?bitrate$128` | **410 死链** |
+| 新（含 albumName=叶惠美） | 320k | 晴天叶惠美（严格命中） | `O600...ogg?bitrate$192`，5.59MB | 206，但 **audio/ogg → AVPlayer 不支持** |
+| 新 | 128k | 晴天叶惠美 | `O800...ogg?bitrate$300` | 410 |
+| 新 | flac | 晴天叶惠美 | `F000...flac?bitrate$2000`，52.83MB | 206，`audio/x-flac` → **可播** |
+
+结论：
+1. 旧 musicInfo 让「严格匹配」失效，退回模糊搜索，拿到的是**已失效的 128k mp3 链接**（410）。这正是日志里「LX成功 → 跳过」的来源之一。
+2. 补全 albumName 后严格匹配命中，但酷我 320k 档返回 ogg，**AVPlayer 不支持 Ogg Vorbis**。只验证状态码会得到「验证通过 → 播放失败 → 跳过」的假阳性。
+3. 同一首歌的 flac 档返回真 flac，52MB，可播。所以正确策略是**容器不支持时换音质档位**（320k → flac），而不是换平台。
+
+### v0.3.0 的解析策略
+
+```
+每个音源：
+  1. loadScript（同 key 同哈希直接复用 context）
+  2. waitForInit 最多 1.5s，等异步 send(inited)
+  3. 平台顺序 kw → wy → tx → kg → mg（实测酷我通道最容易出链）
+  4. 每个平台：
+     a. 直接 id 取链 → 探测（状态码 + 容器 + 时长）
+     b. 容器不支持 → 换备用档（320k ↔ flac）重试
+     c. 仍失败 → search「歌名 + 歌手」→ 打分匹配（歌名 50/歌手 25/专辑 10/时长 20，阈值 60）
+        → 用命中的平台原生 musicInfo 再取链
+  5. 失败冷却记到「音源+平台」，一个平台坏不封整源
+```
+
+`probeAudioURL` 的判定顺序：状态码 → JSON 端点解析 → 网页拒绝 → **容器白名单** → 片段长度（<400KB）→ 时长合理性（按 1600kbps 估 flac）。
+
+**踩坑记录**：flac 的时长估算最初按 900kbps，52MB/269s 会被算成 469 秒，超过 269×2.6 被判「错误文件」。实测 flac 约 1570kbps，改 1600 并把上限放宽到 3.0 倍。
+
+**播放换源**：LX 音源 URL 加载失败时先换下一个 LX 音源（`attemptedLXSourceKeys` 排除已试），再退内置解锁源。旧实现直接跳内置源，第一个 LX 源死链就判整首歌死刑。
+
+
 ## 5. 官方风控（-460 检测到您的网络环境存在风险）
 
 `MusicClient.eapi()` 的 header 曾自相矛盾：

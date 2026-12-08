@@ -604,7 +604,10 @@ enum MusicAPI {
         guard size > 0 else { throw OfflineAudioError.unavailable }
 
         let quality = AudioQuality(rawValue: level)?.badge ?? level
-        let format: OfflineAudioFormat = lxQuality.contains("flac") ? .flac : .mp3
+        // 实际档位可能因容器不支持而降级（320k → flac），格式要按真实档位判断，
+        // 否则下载下来的 flac 会被标成 mp3。
+        let actualQuality = lx.quality ?? lxQuality
+        let format: OfflineAudioFormat = actualQuality.contains("flac") ? .flac : .mp3
         // 稳定标识：URL 去掉签名查询串后取 SHA256 前 32 位作 contentMD5。
         var components = URLComponents(url: lx.url, resolvingAgainstBaseURL: false)
         components?.query = nil

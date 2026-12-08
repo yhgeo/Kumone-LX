@@ -2,6 +2,24 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.3.0 - 2026-12-08
+
+音源解析整体重写，对照 `Lx_Music_Decrypted.ipa` 的 `user-api-preload.js` 逐条对齐。
+
+- **JSContext 缓存**：同一音源同一脚本只 evaluate 一次，脚本内部缓存/异步 inited/token 全部保留。此前每首歌重建 context，639KB 的 fish 脚本光解析就吃掉大半预算
+- **异步 inited 等待**：野草/grass 这类要远程拉配置才 `send(inited)` 的脚本不再被判「上报平台 0 个」
+- **request 支持 form / formData / binary**：jiexiang、xinglan 的 POST 请求不再因为缺 body 必然失败
+- **musicInfo 补全**：补上 songmid/mid/hash/rid/copyrightId/albumName/album/interval/duration/meta。此前 grass 对网易云也读 `songmid`，请求 URL 里直接出现 `undefined`
+- **平台顺序改为 kw → wy → tx → kg → mg**：实测溯音/轻量/fish 的酷我通道最容易出链，网易云通道大量走第三方 API 经常「获取失败」
+- **容器格式检查**：AVPlayer 不支持 Ogg/Opus/WebM/APE/WMA。酷我 320k 固定返回 `.ogg`，旧实现只验证 HTTP 状态码 → 验证通过却播不出来 → 整首歌被跳过。现在识别到不支持格式自动换音质档位（320k → flac）
+- **搜索匹配打分**：跨平台解析先按「歌名+歌手」搜索，再用歌名/歌手/专辑/时长打分选最优，替代「取第一条」。解决播放 Live 版/翻唱/DJ 版
+- **URL 验证改流式读取**：最多读 2KB 即断开。旧实现 `data(for:)` 遇到不支持 Range 的 CDN 等于把整首歌下载一遍
+- **失败冷却细化到「音源+平台」**：一个平台坏不再封掉整个音源
+- **换源重试**：LX 音源 URL 加载失败时先换下一个 LX 音源，不再直接跳到内置解锁源
+- **音源测试重写**：直接复用播放的解析实现，多首探针（晴天/稻香/起风了）共用每档预算，任一成功即通过；测试忽略播放留下的冷却
+- **音源更新**：记录来源 URL，检查远端 `@version`，支持单个/一键更新；列表显示 `旧版本 → 新版本`
+- 新增设置：播放解析每源超时（默认 8s）、整首歌总预算（默认 20s）、不播放试听片段
+
 ## 0.2.9 - 2026-11-29
 
 - 音源测试超时改为整体 deadline：设 5 秒即整档最多 5 秒，不再按平台串行累加到 20 秒

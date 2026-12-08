@@ -4,9 +4,19 @@ import os.log
 
 // MARK: - LX 自定义音源管理器
 //
-// 负责：音源脚本的持久化（导入/删除/启用列表）、把脚本交给引擎加载、
+// 负责：音源脚本的持久化（导入/删除/启用/更新）、把脚本交给引擎加载、
 // 以及对外提供"用已启用音源解析歌曲播放地址"的统一入口。
 // 脚本来源：pdone/lx-music-source 等仓库的 latest.js 原文。
+//
+// v0.3.0 关键修复（对照 Lx_Music_Decrypted.ipa 能正常播放的事实）：
+//   1. 播放时先等脚本异步 inited，再按平台逐个解析，不再"capabilities 为空就判死"。
+//   2. 平台顺序固定为 kw → wy → tx → kg → mg：实测酷我通道最容易出链，
+//      旧实现 sorted() 让 kg 排第一，纯浪费预算。
+//   3. 每个平台失败后，若脚本支持 search，用「歌名 + 歌手」搜索并按
+//      歌名/歌手/专辑/时长打分选最优结果，解决"命中 Live 版/翻唱 → 播放不相关音频"。
+//   4. URL 验证改为流式读取前 2KB，不再可能下载整首歌；并按时长过滤试听片段/错误文件。
+//   5. 失败冷却细化到「音源 + 平台」，一个平台坏不再封掉整个音源。
+//   6. 新增音源更新：记录来源 URL，检查远端 @version，一键更新。
 
 final class LXSourceManager: ObservableObject {
     static let shared = LXSourceManager()
@@ -16,14 +26,18 @@ final class LXSourceManager: ObservableObject {
     /// 最近一次测试结果，按音源 key 索引，供设置页列表直接展示延迟/音质。
     @Published var testCache: [String: TestResult] = [:]
     @Published var lastError: String?
+    /// 已检测到的新版本：key -> 远端版本号。
+    @Published private(set) var availableUpdates: [String: String] = [:]
+    /// 正在检查更新的音源 key（UI 显示进度）。
+    @Published private(set) var updatingKeys: Set<String> = []
 
-    /// 本会话内解析失败/假 URL 的音源，短时间内跳过，避免每首都重复试错浪费时间。
-    private var failedKeys: [String: Date] = [:]
-    private let failureCooldown: TimeInterval = 300  // 5 分钟后允许重试，应对临时故障
+    /// 本会话内解析失败的「音源|平台」，短时间内跳过，避免每首都重复试错浪费时间。
+    private var failedSlots: [String: Date] = [:]
+    private let failureCooldown: TimeInterval = 180  // 3 分钟后允许重试
 
     /// 手动测试后清空失败黑名单，让用户能立即重试。
     func resetFailures() {
-        failedKeys.removeAll()
+        failedSlots.removeAll()
     }
 
     private let log = Logger(subsystem: "sb.moe.kumone", category: "lx-source-mgr")
@@ -31,11 +45,31 @@ final class LXSourceManager: ObservableObject {
     private let fm = FileManager.default
     private let root: URL
     private let enabledKey = "lx.enabledSources"
+    /// 音源来源记录：key -> { remoteURL, importedAt, version }
+    private var manifest: [String: ManifestEntry] = [:]
+
+    struct ManifestEntry: Codable {
+        var remoteURL: String?
+        var importedAt: Date?
+        var version: String?
+    }
+
+    /// 音源更新项。
+    struct SourceUpdate: Identifiable {
+        var id: String { key }
+        let key: String
+        let name: String
+        let currentVersion: String
+        let remoteVersion: String
+        let remoteURL: String
+        let raw: String
+    }
 
     init() {
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first!
         root = docs.appendingPathComponent("LXSources", isDirectory: true)
         try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        loadManifest()
         loadPersisted()
         let saved = UserDefaults.standard.stringArray(forKey: enabledKey) ?? []
         enabledKeys = saved
@@ -44,6 +78,8 @@ final class LXSourceManager: ObservableObject {
     private func fileURL(for key: String) -> URL {
         root.appendingPathComponent("\(key).js")
     }
+
+    private var manifestURL: URL { root.appendingPathComponent("manifest.json") }
 
     private var validKey: CharacterSet { CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-")) }
 
@@ -67,8 +103,9 @@ final class LXSourceManager: ObservableObject {
     }
 
     /// 从脚本原文导入一个音源。key 唯一，绝不覆盖已有音源。
+    /// - Parameter remoteURL: 脚本来源地址，用于后续「检查更新」；粘贴导入传 nil。
     @discardableResult
-    func importScript(_ raw: String, key providedKey: String? = nil) async -> LXSourceMeta? {
+    func importScript(_ raw: String, key providedKey: String? = nil, remoteURL: String? = nil) async -> LXSourceMeta? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             await MainActor.run { lastError = "脚本内容为空" }
@@ -77,8 +114,12 @@ final class LXSourceManager: ObservableObject {
         let meta0 = LXSourceEngine.parseMeta(trimmed, key: "tmp")
         let key = uniqueKey(providedKey, raw: trimmed, meta: meta0)
         await engine.loadScript(trimmed, key: key)
-        let meta = LXSourceEngine.parseMeta(trimmed, key: key)
+        await engine.waitForInit(timeout: 1.0)
+        var meta = LXSourceEngine.parseMeta(trimmed, key: key)
+        meta.remoteURL = remoteURL
         try? trimmed.write(to: fileURL(for: key), atomically: true, encoding: .utf8)
+        manifest[key] = ManifestEntry(remoteURL: remoteURL, importedAt: Date(), version: meta.version)
+        saveManifest()
         await MainActor.run {
             if let idx = sources.firstIndex(where: { $0.key == key }) {
                 sources[idx] = meta
@@ -96,10 +137,10 @@ final class LXSourceManager: ObservableObject {
 
     /// 批量从 pdone/lx-music-source 导入全部音源。返回成功导入的数量。
     @discardableResult
-    func importBatch(_ items: [(key: String, raw: String)]) async -> Int {
+    func importBatch(_ items: [(key: String, raw: String, url: String?)]) async -> Int {
         var count = 0
         for item in items where !item.raw.trimmingCharacters(in: .whitespaces).isEmpty {
-            if await importScript(item.raw, key: item.key) != nil { count += 1 }
+            if await importScript(item.raw, key: item.key, remoteURL: item.url) != nil { count += 1 }
         }
         return count
     }
@@ -122,7 +163,7 @@ final class LXSourceManager: ObservableObject {
             return (0, 0, ["获取音源列表失败：\(error.localizedDescription)"])
         }
 
-        var items: [(key: String, raw: String)] = []
+        var items: [(key: String, raw: String, url: String?)] = []
         var failures: [String] = []
         for dir in dirs {
             guard let name = dir["name"] as? String else { continue }
@@ -137,7 +178,7 @@ final class LXSourceManager: ObservableObject {
                 }
                 let raw = String(data: data, encoding: .utf8) ?? ""
                 if raw.isEmpty { failures.append("\(name): 空内容"); continue }
-                items.append((key: name, raw: raw))
+                items.append((key: name, raw: raw, url: jsURL))
             } catch {
                 failures.append("\(name): \(error.localizedDescription)")
             }
@@ -150,6 +191,9 @@ final class LXSourceManager: ObservableObject {
         try? fm.removeItem(at: fileURL(for: key))
         sources.removeAll { $0.key == key }
         enabledKeys.removeAll { $0 == key }
+        manifest.removeValue(forKey: key)
+        availableUpdates.removeValue(forKey: key)
+        saveManifest()
         persistEnabled()
     }
 
@@ -169,7 +213,9 @@ final class LXSourceManager: ObservableObject {
             let key = String(file.dropLast(3))
             guard let raw = try? String(contentsOf: fileURL(for: key), encoding: .utf8) else { continue }
             // 元信息从注释解析，不执行脚本（脚本在首次解析时懒加载）
-            loaded.append(metaFromComment(raw, key: key))
+            var meta = metaFromComment(raw, key: key)
+            meta.remoteURL = manifest[key]?.remoteURL
+            loaded.append(meta)
         }
         sources = loaded.sorted { $0.key < $1.key }
     }
@@ -185,97 +231,504 @@ final class LXSourceManager: ObservableObject {
                             version: field("version"), description: field("description"), rawScript: raw)
     }
 
+    // MARK: - 音源更新
+
+    private func loadManifest() {
+        guard let data = try? Data(contentsOf: manifestURL) else { return }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let decoded = try? decoder.decode([String: ManifestEntry].self, from: data) else { return }
+        manifest = decoded
+    }
+
+    private func saveManifest() {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        if let data = try? encoder.encode(manifest) {
+            try? data.write(to: manifestURL, options: .atomic)
+        }
+    }
+
+    /// 音源来源地址。老版本导入的音源没有记录，按 pdone 仓库目录名推断，
+    /// 这样升级后已有的音源也能检查更新（404 时静默跳过）。
+    private func remoteURL(for key: String) -> String? {
+        if let u = manifest[key]?.remoteURL, !u.isEmpty { return u }
+        if let u = sources.first(where: { $0.key == key })?.remoteURL, !u.isEmpty { return u }
+        guard key.count >= 2, key.count <= 40, !key.hasPrefix("src") else { return nil }
+        return "https://raw.githubusercontent.com/pdone/lx-music-source/main/\(key)/latest.js"
+    }
+
+    /// 检查单个音源是否有新版本。返回 nil 表示无更新/无来源/请求失败。
+    func checkUpdate(for key: String) async -> SourceUpdate? {
+        guard let meta = sources.first(where: { $0.key == key }),
+              let remote = remoteURL(for: key),
+              let url = URL(string: remote) else { return nil }
+        await MainActor.run { updatingKeys.insert(key) }
+        defer { Task { @MainActor in self.updatingKeys.remove(key) } }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 10
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, resp) = try? await URLSession.shared.data(for: request),
+              ((resp as? HTTPURLResponse)?.statusCode ?? 200) == 200,
+              let raw = String(data: data, encoding: .utf8), !raw.isEmpty else { return nil }
+        let remoteMeta = LXSourceEngine.parseMeta(raw, key: key)
+        guard Self.isNewer(remoteMeta.version, than: meta.version) else { return nil }
+        return SourceUpdate(key: key, name: meta.name.isEmpty ? key : meta.name,
+                            currentVersion: meta.version, remoteVersion: remoteMeta.version,
+                            remoteURL: remote, raw: raw)
+    }
+
+    /// 检查全部音源更新，返回有更新的列表，并写入 availableUpdates 供 UI 标记。
+    func checkAllUpdates() async -> [SourceUpdate] {
+        var found: [SourceUpdate] = []
+        for source in orderedSources {
+            guard remoteURL(for: source.key) != nil else { continue }
+            if let update = await checkUpdate(for: source.key) {
+                found.append(update)
+            }
+        }
+        let map = Dictionary(uniqueKeysWithValues: found.map { ($0.key, $0.remoteVersion) })
+        await MainActor.run { availableUpdates = map }
+        return found
+    }
+
+    /// 应用一个更新：覆盖脚本文件、重新加载、刷新元信息。
+    @discardableResult
+    func apply(_ update: SourceUpdate) async -> Bool {
+        let trimmed = update.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        do {
+            try trimmed.write(to: fileURL(for: update.key), atomically: true, encoding: .utf8)
+        } catch {
+            await MainActor.run { lastError = "写入失败：\(error.localizedDescription)" }
+            return false
+        }
+        await engine.loadScript(trimmed, key: update.key)
+        await engine.waitForInit(timeout: 1.0)
+        var meta = LXSourceEngine.parseMeta(trimmed, key: update.key)
+        meta.remoteURL = update.remoteURL
+        manifest[update.key] = ManifestEntry(remoteURL: update.remoteURL, importedAt: Date(), version: meta.version)
+        saveManifest()
+        await MainActor.run {
+            if let idx = sources.firstIndex(where: { $0.key == update.key }) { sources[idx] = meta }
+            availableUpdates.removeValue(forKey: update.key)
+            testCache.removeValue(forKey: update.key)
+        }
+        failedSlots.removeAll()
+        log.info("updated LX source \(update.key, privacy: .public) -> \(meta.version, privacy: .public)")
+        return true
+    }
+
+    /// 一键更新全部已检测到的音源。返回 (成功数, 失败数)。
+    func updateAll() async -> (ok: Int, failed: Int) {
+        let updates = await checkAllUpdates()
+        var ok = 0, failed = 0
+        for update in updates {
+            if await apply(update) { ok += 1 } else { failed += 1 }
+        }
+        return (ok, failed)
+    }
+
+    /// 版本号比较：按数字段比较，"v1.2.10" > "v1.2.9"；无法解析时退化为不相等即有更新。
+    static func isNewer(_ remote: String, than local: String) -> Bool {
+        let r = remote.trimmingCharacters(in: .whitespaces)
+        let l = local.trimmingCharacters(in: .whitespaces)
+        guard !r.isEmpty else { return false }
+        if r == l { return false }
+        let rn = numbers(in: r), ln = numbers(in: l)
+        if !rn.isEmpty, !ln.isEmpty {
+            for i in 0..<max(rn.count, ln.count) {
+                let a = i < rn.count ? rn[i] : 0
+                let b = i < ln.count ? ln[i] : 0
+                if a != b { return a > b }
+            }
+            return false
+        }
+        return true
+    }
+
+    private static func numbers(in s: String) -> [Int] {
+        s.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+    }
+
+    // MARK: - URL 验证
+
+    /// URL 探测结果。区分「格式不支持」与「地址无效」：
+    /// 前者换音质档位还能救，后者只能换平台/音源。
+    enum AudioProbe {
+        case playable(URL)
+        /// AVPlayer 解不了的容器（ogg/opus/webm/ape/wma）。酷我的 320k 就是 ogg，
+        /// 旧实现只验证 HTTP 状态码，验证通过却播不出来 → 整首歌被跳过。
+        case unsupportedFormat
+        /// 网页/纯文本/试听片段/时长明显不符/死链
+        case rejected
+    }
+
     /// 验证音源 URL 是否可播，并返回「最终可播的 URL」。
     /// 音源返回的可能是：直链音频 / 302 转发 / JSON API 端点（需解析出真实 url）。
-    /// 用 Range 请求只取前 2KB，IAM 跟随重定向；JSON 则提取 url 字段递归验证。
-    /// 返回 nil 表示不可用。
-    private func verifyAudioURL(_ url: URL, depth: Int = 0) async -> URL? {
-        if depth > 2 { return nil }
+    ///
+    /// 用流式读取，最多读 2KB 就断开：旧实现用 data(for:) 会等待整个响应体，
+    /// 遇到不支持 Range 的 CDN 等于把整首歌下载一遍，测试和播放都被拖到超时。
+    /// 同时按时长过滤试听片段与明显错误的文件（"播放不相关音频"的最后一道闸）。
+    private func probeAudioURL(_ url: URL, expectedSeconds: TimeInterval = 0,
+                               quality: String = "320k", depth: Int = 0) async -> AudioProbe {
+        if depth > 2 { return .rejected }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
         // 不带 Referer：与播放/下载链路一致，且 music.163.com Referer 会触发酷我/网易防盗链。
-        request.timeoutInterval = 4
+        request.timeoutInterval = 6
         do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return nil }
-            guard (200...206).contains(http.statusCode) else { return nil }
+            let (bytes, response) = try await URLSession.shared.bytes(for: request)
+            guard let http = response as? HTTPURLResponse else { return .rejected }
+            guard (200...206).contains(http.statusCode) else { return .rejected }
             let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
-            // 重定向到最终地址：URLSession 默认跟随，response.url 即最终地址
             let finalURL = response.url ?? url
-            // JSON API 端点：解析常见字段里的真实 url，递归验证
+
+            var head = Data()
+            let isTextual = contentType.contains("json") || contentType.contains("javascript") || contentType.contains("text/")
+            let cap = isTextual ? 65_536 : 2_048
+            for try await byte in bytes {
+                head.append(byte)
+                if head.count >= cap { break }
+            }
+
             if contentType.contains("json") || contentType.contains("javascript"),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+               let obj = try? JSONSerialization.jsonObject(with: head) as? [String: Any] {
                 for key in ["url", "data", "musicUrl", "link", "playUrl"] {
                     if let s = obj[key] as? String, let u = URL(string: s), s.hasPrefix("http") {
-                        return await verifyAudioURL(u, depth: depth + 1)
+                        return await probeAudioURL(u, expectedSeconds: expectedSeconds,
+                                                   quality: quality, depth: depth + 1)
                     }
                     if let nested = obj[key] as? [String: Any],
                        let s = nested["url"] as? String, let u = URL(string: s), s.hasPrefix("http") {
-                        return await verifyAudioURL(u, depth: depth + 1)
+                        return await probeAudioURL(u, expectedSeconds: expectedSeconds,
+                                                   quality: quality, depth: depth + 1)
                     }
                 }
-                return nil
+                return .rejected
             }
             // 网页/纯文本错误页：拒绝
-            if contentType.contains("text/html") || contentType.contains("text/plain") { return nil }
-            // 识别「仅可在XX最新版播放」这类试听/提示音片段：
-            // Content-Range 里的总长度通常只有一百多 KB（几十秒），远小于整曲。
+            if contentType.contains("text/html") || contentType.contains("text/plain") { return .rejected }
+            guard !head.isEmpty else { return .rejected }
+
+            // 容器格式：AVPlayer 不支持 Ogg/Opus/WebM/APE/WMA。
+            // 酷我 320k 接口固定返回 .ogg（audio/ogg），这是「验证通过却跳过」的元凶。
+            if !Self.isPlayableContainer(contentType: contentType, url: finalURL) {
+                return .unsupportedFormat
+            }
+
+            // 总长度：优先 Content-Range，其次 Content-Length（200 响应）
+            var total: Int64 = 0
             if let range = http.value(forHTTPHeaderField: "Content-Range"),
                let slash = range.lastIndex(of: "/") {
-                let totalStr = range[range.index(after: slash)...]
-                if let total = Int64(totalStr.trimmingCharacters(in: .whitespaces)),
-                   total > 0, total < 400_000 {
-                    return nil
-                }
+                total = Int64(range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if http.statusCode == 200 {
+                total = http.expectedContentLength
             }
-            return data.isEmpty ? nil : finalURL
+            // 「仅可在XX最新版播放」这类提示音片段通常一百多 KB
+            if total > 0, total < 400_000 { return .rejected }
+            // 时长合理性：按音质估算比特率，估算时长与歌曲时长差太多就是错误文件。
+            // 无损按 1600kbps 估（实测 52MB/269s ≈ 1570kbps），用 900 会把正常 flac 误判成"过长"。
+            if total > 0, expectedSeconds > 60 {
+                let kbps: Double
+                if quality.contains("flac24") { kbps = 3000 }
+                else if quality.contains("flac") { kbps = 1600 }
+                else if quality.contains("320") { kbps = 320 }
+                else { kbps = 128 }
+                let estimated = Double(total) * 8 / (kbps * 1000)
+                if estimated < expectedSeconds * 0.4 { return .rejected }   // 试听/片段
+                if estimated > expectedSeconds * 3.0 { return .rejected }   // 串烧/整张专辑/错误文件
+            }
+            return .playable(finalURL)
         } catch {
-            return nil
+            return .rejected
         }
     }
 
+    /// AVPlayer 能解的容器白名单。未知类型放行，只拦明确不支持的。
+    static func isPlayableContainer(contentType: String, url: URL) -> Bool {
+        let ct = contentType.lowercased()
+        let ext = url.pathExtension.lowercased()
+        let badMarkers = ["ogg", "opus", "webm", "ape", "wma", "amr"]
+        if badMarkers.contains(where: { ct.contains($0) }) { return false }
+        if badMarkers.contains(ext) { return false }
+        let goodMarkers = ["mpeg", "mp3", "mp4", "m4a", "aac", "flac", "wav", "aiff", "aif"]
+        if goodMarkers.contains(where: { ct.contains($0) }) { return true }
+        if ["mp3", "m4a", "aac", "flac", "wav", "aiff", "aif"].contains(ext) { return true }
+        return true
+    }
+    // MARK: - 播放解析
+
+    /// 平台尝试顺序：酷我第一。实测 suyin/qingliang/fish 的 kw 通道最容易出链，
+    /// 而 wy 通道大量走第三方 API（oiapi 等）经常直接「获取失败」。
+    /// 网易云 id 只有 wy 对得上，但 kw 脚本普遍按「歌名+专辑」搜索，反而更稳。
+    private static let platformPriority = ["kw", "wy", "tx", "kg", "mg"]
+
+    private func orderedPlatforms(_ reported: [String]) -> [String] {
+        var result = Self.platformPriority.filter { reported.contains($0) }
+        result += reported.filter { !Self.platformPriority.contains($0) }.sorted()
+        return result
+    }
+
+    private func slot(_ key: String, _ platform: String) -> String { "\(key)|\(platform)" }
+
+    private func inCooldown(_ key: String, _ platform: String) -> Bool {
+        guard let at = failedSlots[slot(key, platform)] else { return false }
+        return Date().timeIntervalSince(at) < failureCooldown
+    }
+
+    private func prefSeconds(_ key: String, _ fallback: Double) -> Double {
+        if let d = UserDefaults.standard.object(forKey: key) as? Double { return d }
+        if let i = UserDefaults.standard.object(forKey: key) as? Int { return Double(i) }
+        return fallback
+    }
+
     /// 用已启用的音源依次尝试解析歌曲播放地址。返回第一个「验证可播」者。
-    /// 关键：音源返回的 URL 可能是无效网页/反爬地址（测试只看 scheme 会假阳性），
-    /// 必须先验证再采用，否则 AVPlayer 加载失败就跳过整首歌。
-    func resolve(track: Track, quality: String = "128k") async -> LXResolvedURL? {
+    /// - Parameter excluding: 本次播放已试过且失败的音源 key，URL 加载失败重试时用。
+    func resolve(track: Track, quality: String = "128k",
+                 excluding: Set<String> = []) async -> LXResolvedURL? {
         let diag = PlaybackDiagnostics.shared
         let now = Date()
-        // 清掉过期的失败记录
-        failedKeys = failedKeys.filter { now.timeIntervalSince($0.value) < failureCooldown }
-        let keys = enabledKeys
-        diag.log("音源", "播放解析启用音源 \(keys.count) 个: \(keys.joined(separator: ",")) 黑名单 \(failedKeys.count) 个")
+        failedSlots = failedSlots.filter { now.timeIntervalSince($0.value) < failureCooldown }
+        let keys = enabledKeys.filter { !excluding.contains($0) }
+        let perSource = prefSeconds("lx.playTimeout", 8)
+        let totalBudget = max(perSource, prefSeconds("lx.totalTimeout", 20))
+        let hardDeadline = Date().addingTimeInterval(totalBudget)
+        diag.log("音源", "播放解析启用音源 \(keys.count) 个: \(keys.joined(separator: ",")) 黑名单 \(failedSlots.count) 个 预算\(Int(perSource))s/源 总\(Int(totalBudget))s")
+
         for key in keys {
-            // 冷却中的音源直接跳过，避免每首歌重复试错（幻音/长青等假 URL 音源）
-            if let failedAt = failedKeys[key], now.timeIntervalSince(failedAt) < failureCooldown {
-                diag.log("音源", "⊘ \(key) 在失败冷却中，跳过")
-                continue
+            if Date() > hardDeadline {
+                diag.log("音源", "总预算耗尽，停止尝试")
+                break
             }
             guard let meta = sources.first(where: { $0.key == key }) else { continue }
-            let start = Date()
-            await engine.loadScript(meta.rawScript, key: key)
-            try? await Task.sleep(for: .milliseconds(120))
-            // 每个音源整体 2 秒超时（引擎内部实现）
-            let result = try? await engine.resolve(musicInfo: track.lxMusicInfo, quality: quality, timeout: 2)
-            let elapsed = Date().timeIntervalSince(start)
-            guard let result else {
-                failedKeys[key] = Date()
-                diag.log("音源", "✗ \(meta.name) key=\(key) 耗时\(String(format:"%.1f",elapsed))s 未返回URL（加入冷却）")
-                continue
+            let sourceStart = Date()
+            let sourceDeadline = min(hardDeadline, sourceStart.addingTimeInterval(perSource))
+            if let hit = await resolveWithSource(meta, track: track, quality: quality,
+                                                 deadline: sourceDeadline, tag: "音源") {
+                return hit
             }
-            // 验证 URL 真是音频，并用解析出的最终地址替换（JSON API 端点需解析）
-            if let finalURL = await verifyAudioURL(result.url) {
-                failedKeys.removeValue(forKey: key)  // 成功则移出黑名单
-                diag.log("音源", "✓ \(meta.name) key=\(key) platform=\(result.sourceName) 耗时\(String(format:"%.1f",elapsed))s host=\(finalURL.host() ?? "?") 验证通过")
-                return LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
-            } else {
-                failedKeys[key] = Date()
-                diag.log("音源", "✗ \(meta.name) key=\(key) 返回URL验证失败 host=\(result.url.host() ?? "?") 加入冷却")
-            }
+            let elapsed = Date().timeIntervalSince(sourceStart)
+            diag.log("音源", "✗ \(meta.name) key=\(key) 耗时\(String(format:"%.1f",elapsed))s 本音源未取到可播地址")
         }
         return nil
     }
+
+    /// 单个音源内部的解析：等 inited → 按平台顺序 → 直接 id → search 兜底 → 验证。
+    /// 播放与测试共用这一份实现，测试结果才与真实播放一致。
+    private func resolveWithSource(_ meta: LXSourceMeta, track: Track, quality: String,
+                                   deadline: Date, tag: String) async -> LXResolvedURL? {
+        let diag = PlaybackDiagnostics.shared
+        let key = meta.key
+        await engine.loadScript(meta.rawScript, key: key)
+        let wait = min(1.5, max(0.3, deadline.timeIntervalSinceNow))
+        let reported = await engine.waitForInit(timeout: wait)
+        let platforms = orderedPlatforms(reported.isEmpty ? engine.availableSources() : reported)
+        guard !platforms.isEmpty else {
+            diag.log(tag, "✗ \(meta.name) key=\(key) 未上报平台（脚本可能依赖远程配置）")
+            return nil
+        }
+
+        // 音质阶梯：请求档 + 一个备用档（最多两次，避免单个坏平台吃掉全部预算）。
+        // 酷我 320k 接口固定返回 .ogg，AVPlayer 解不了；flac 档返回真 flac，可播。
+        // 128k 档经常返回 410 死链，同样靠备用档救。
+        let fallbackQuality: String = {
+            switch quality {
+            case "flac24bit": return "flac"
+            case "flac": return "320k"
+            default: return "flac"
+            }
+        }()
+        let ladder = quality == fallbackQuality ? [quality] : [quality, fallbackQuality]
+
+        var lastDiag = ""
+        for platform in platforms {
+            guard Date() < deadline else { break }
+            if inCooldown(key, platform) {
+                diag.log(tag, "⊘ \(key)/\(platform) 在失败冷却中，跳过")
+                continue
+            }
+
+            // 第一轮：直接用 Track 的网易云 id。kw 的脚本普遍按歌名+专辑搜索，
+            // 补全 albumName 后能严格命中；wy 平台 id 也对得上。
+            for q in ladder {
+                guard Date() < deadline else { break }
+                let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.5)
+                guard let result = await engine.resolveForPlatform(
+                    platform, musicInfo: track.lxMusicInfo, quality: q, timeout: budget) else {
+                    lastDiag = engine.diagnostic()
+                    continue
+                }
+                switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
+                case .playable(let finalURL):
+                    failedSlots.removeValue(forKey: slot(key, platform))
+                    diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(platform) q=\(q) host=\(finalURL.host() ?? "?") 验证通过")
+                    return LXResolvedURL(url: finalURL, sourceName: platform,
+                                         sourceLabel: meta.name, sourceKey: key,
+                                         quality: q)
+                case .unsupportedFormat:
+                    diag.log(tag, "↻ \(key)/\(platform) \(q) 返回 AVPlayer 不支持的容器，降档重试")
+                    continue
+                case .rejected:
+                    // 死链/试听片段：换备用档可能拿到另一个资源（酷我 128k 常 410，flac 正常）
+                    lastDiag = "\(platform) 返回地址不可播（\(result.url.host() ?? "?"))"
+                    continue
+                }
+            }
+
+            // 第二轮：脚本支持 search 时，用「歌名 + 歌手」拿平台原生 musicInfo，
+            // 打分选最优结果再取链。这是跨平台解析的正确做法——
+            // 旧版取搜索结果第一条，才会命中「晴天 (Live)」。
+            if engine.supportsSearch(platform: platform), Date() < deadline {
+                let remain = max(1.5, deadline.timeIntervalSinceNow)
+                let keyword = "\(track.name) \(track.artists.first?.name ?? "")"
+                    .trimmingCharacters(in: .whitespaces)
+                let songs = await engine.search(platform: platform, keyword: keyword,
+                                                timeout: min(3.0, remain))
+                if let best = Self.bestMatch(in: songs, for: track) {
+                    for q in ladder {
+                        guard Date() < deadline else { break }
+                        let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.5)
+                        guard let result = await engine.resolveForPlatform(
+                            platform, musicInfo: best, quality: q, timeout: budget) else {
+                            lastDiag = engine.diagnostic()
+                            continue
+                        }
+                        switch await probeAudioURL(result.url, expectedSeconds: track.duration, quality: q) {
+                        case .playable(let finalURL):
+                            failedSlots.removeValue(forKey: slot(key, platform))
+                            diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(platform)(search) q=\(q) host=\(finalURL.host() ?? "?") 验证通过")
+                            return LXResolvedURL(url: finalURL, sourceName: platform,
+                                                 sourceLabel: meta.name, sourceKey: key,
+                                                 quality: q)
+                        case .unsupportedFormat:
+                            diag.log(tag, "↻ \(key)/\(platform) \(q)(search) 容器不支持，降档重试")
+                            continue
+                        case .rejected:
+                            lastDiag = "\(platform)(search) 返回地址不可播"
+                            break
+                        }
+                    }
+                } else {
+                    lastDiag = "[search:\(platform)] 无匹配结果"
+                }
+            }
+            failedSlots[slot(key, platform)] = Date()
+            diag.log(tag, "✗ \(key)/\(platform) 失败 诊断=\(lastDiag.isEmpty ? "无" : lastDiag)")
+        }
+        return nil
+    }
+
+    // MARK: - 搜索结果匹配
+
+    /// 从脚本返回的搜索结果里挑出与 Track 最匹配的一条。
+    /// 旧实现直接取第一条，命中「晴天 (Live)」「晴天 DJ版」就播放错误音频。
+    static func bestMatch(in songs: [[String: Any]], for track: Track) -> [String: Any]? {
+        var best: ([String: Any], Double)?
+        for song in songs {
+            let score = matchScore(song, track)
+            if score >= 60, best == nil || score > best!.1 {
+                best = (song, score)
+            }
+        }
+        return best?.0
+    }
+
+    /// 匹配打分：歌名 50 / 歌手 25 / 专辑 10 / 时长 20，满分 105。
+    /// 低于 60 视为不同歌曲，宁可失败也不播错。
+    static func matchScore(_ candidate: [String: Any], track: Track) -> Double {
+        func str(_ keys: [String]) -> String {
+            for k in keys {
+                if let s = candidate[k] as? String, !s.isEmpty { return s }
+                if let n = candidate[k] as? NSNumber { return n.stringValue }
+                // 部分音源把歌手/艺人返回成数组
+                if let arr = candidate[k] as? [String], !arr.isEmpty {
+                    return arr.joined(separator: "/")
+                }
+                if let arr = candidate[k] as? [[String: Any]] {
+                    let names = arr.compactMap { $0["name"] as? String }.filter { !$0.isEmpty }
+                    if !names.isEmpty { return names.joined(separator: "/") }
+                }
+            }
+            if let meta = candidate["meta"] as? [String: Any] {
+                for k in keys {
+                    if let s = meta[k] as? String, !s.isEmpty { return s }
+                }
+            }
+            return ""
+        }
+        let candName = normalize(str(["name", "songname", "title", "song"]))
+        let trackName = normalize(track.name)
+        guard !candName.isEmpty, !trackName.isEmpty else { return 0 }
+
+        var score = 0.0
+        if candName == trackName { score += 50 }
+        else if candName.contains(trackName) || trackName.contains(candName) { score += 32 }
+        else { return 0 }   // 歌名对不上，直接淘汰
+
+        let candSinger = normalize(str(["singer", "artist", "artists"]))
+        let trackSingers = track.artists.map { normalize($0.name) }.filter { !$0.isEmpty }
+        if !candSinger.isEmpty, !trackSingers.isEmpty {
+            if trackSingers.contains(where: { candSinger.contains($0) || $0.contains(candSinger) }) {
+                score += 25
+            } else {
+                score -= 10   // 歌手不符，可能是翻唱
+            }
+        }
+
+        let candAlbum = normalize(str(["albumName", "album"]))
+        let trackAlbum = normalize(track.album.name)
+        if !candAlbum.isEmpty, !trackAlbum.isEmpty,
+           candAlbum == trackAlbum || candAlbum.contains(trackAlbum) || trackAlbum.contains(candAlbum) {
+            score += 10
+        }
+
+        if let candSeconds = seconds(from: candidate), candSeconds > 30, track.duration > 30 {
+            let diff = abs(candSeconds - track.duration)
+            if diff <= 3 { score += 20 }
+            else if diff <= 8 { score += 10 }
+            else if diff > 20 { score -= 25 }   // 长度差太多：现场版/串烧/DJ版
+        }
+        return score
+    }
+
+    private static func seconds(from candidate: [String: Any]) -> Double? {
+        for key in ["interval", "duration", "dt"] {
+            if let s = candidate[key] as? String, s.contains(":") {
+                let parts = s.split(separator: ":").compactMap { Double($0) }
+                if parts.count >= 2 { return parts[0] * 60 + parts[1] }
+            }
+            if let n = candidate[key] as? NSNumber {
+                let v = n.doubleValue
+                if v > 10000 { return v / 1000 }
+                if v > 0 { return v }
+            }
+            if let s = candidate[key] as? String, let v = Double(s) {
+                return v > 10000 ? v / 1000 : v
+            }
+        }
+        if let meta = candidate["meta"] as? [String: Any] {
+            return seconds(from: meta)
+        }
+        return nil
+    }
+
+    /// 歌名规范化：全角转半角、去括号内容、去标点空格、小写。
+    static func normalize(_ s: String) -> String {
+        guard !s.isEmpty else { return "" }
+        var out = s.lowercased()
+        out = out.replacingOccurrences(of: "（", with: "(").replacingOccurrences(of: "）", with: ")")
+        // 去掉括号及其内容（Live/Remix/伴奏/DJ版 等标记）
+        out = out.replacingOccurrences(of: "\\([^)]*\\)", with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: "\\[[^\\]]*\\]", with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: "\\s+", with: "", options: .regularExpression)
+        out = out.replacingOccurrences(of: "[^0-9a-z\\u4e00-\\u9fa5]", with: "", options: .regularExpression)
+        return out
+    }
+
+    // MARK: - 测试
 
     /// 单个音质的测试结果（quality 为官方档位 key，显示用 displayName）。
     struct QualityResult: Identifiable {
@@ -284,6 +737,7 @@ final class LXSourceManager: ObservableObject {
         var displayName: String { AudioQuality(rawValue: quality)?.displayName ?? quality }
         let ok: Bool
         let elapsed: TimeInterval
+        let platform: String?
     }
 
     /// 音源可用性测试结果。
@@ -301,16 +755,12 @@ final class LXSourceManager: ObservableObject {
     /// 音源测试档位与官方音质设置完全一致（标准/较高/极高/无损/Hi-Res）。
     static let testQualities = AudioQuality.allCases.map(\.rawValue)
 
-    /// 测试完成后应用结果：按"成功优先、延迟从低到高"重排启用顺序；
-    /// 完全不通的音源自动取消启用。返回被禁用的音源名列表。
+    /// 测试完成后应用结果：按"成功优先、延迟从低到高"重排启用顺序。
     @discardableResult
     func applyTestResults(_ results: [TestResult]) -> [String] {
-        failedKeys.removeAll()  // 测试结果刷新后重置冷却
+        failedSlots.removeAll()  // 测试结果刷新后重置冷却
         let okByKey = Dictionary(uniqueKeysWithValues: results.map { ($0.key, $0) })
-        // 只用《晴天》一首做探针，某首失败不等于音源不可用（很多音源靠歌名匹配）。
-        // 因此不再自动停用失败音源，只把它们排到后面，由用户自己决定。
         let disabled: [String] = []
-        // 成功且快的排前面，失败的排后面
         enabledKeys.sort { a, b in
             let ra = okByKey[a], rb = okByKey[b]
             switch (ra?.ok, rb?.ok) {
@@ -320,7 +770,6 @@ final class LXSourceManager: ObservableObject {
             default: return a < b
             }
         }
-        // sources 也按同一顺序排，UI 顺序 = 播放顺序
         sources.sort { a, b in
             let ia = enabledKeys.firstIndex(of: a.key) ?? Int.max
             let ib = enabledKeys.firstIndex(of: b.key) ?? Int.max
@@ -339,92 +788,75 @@ final class LXSourceManager: ObservableObject {
         }
     }
 
-    /// 对单个音源做实测：加载脚本 -> 逐音质解析样例歌 -> 记录耗时/结果。
+    /// 测试探针：多首完整字段的样例，覆盖中文/英文、男声/女声。
+    /// 旧实现硬编码一个可能已失效的网易云 id（1295216600）且缺 albumName，
+    /// 导致严格匹配的音源被误判失败。现在任一探针成功即视为可用。
+    private static let probes: [(name: String, singer: String, album: String, durationMS: Int, id: Int)] = [
+        ("晴天", "周杰伦", "叶惠美", 269_000, 186016),
+        ("稻香", "周杰伦", "魔杰座", 223_000, 185809),
+        ("起风了", "买辣椒也用券", "起风了", 325_000, 1330348068),
+    ]
+
+    private func probeTrack(_ p: (name: String, singer: String, album: String, durationMS: Int, id: Int)) -> Track {
+        Track(probeID: p.id, name: p.name, singer: p.singer,
+              albumName: p.album, durationMS: p.durationMS)
+    }
+
+    /// 对单个音源做实测：直接复用播放的解析实现（resolveWithSource），
+    /// 多首探针共用每档预算，任一成功即通过。测试结果与真实播放必然一致。
     /// - Parameters:
-    ///   - timeout: 单档音质的解析超时秒数（用户可调 1~15）。
+    ///   - timeout: 单档音质的整体预算秒数（用户可调 3~20）。
     ///   - qualities: 要测试的官方音质档位 key 列表（用户可只选一档）。
-    func testSource(_ key: String, timeout: TimeInterval = 3,
+    func testSource(_ key: String, timeout: TimeInterval = 8,
                     qualities: [String]? = nil) async -> TestResult {
         let testQualities = qualities ?? Self.testQualities
         guard let meta = sources.first(where: { $0.key == key }) else {
             return TestResult(key: key, name: key, ok: false, elapsed: 0,
                               platform: nil, message: "未找到音源")
         }
-        // 测试探针：与真实播放完全相同的数字 id musicInfo。
-        // 本地 node 实测（probe.js）：数字 id 在 suyin/fish 等音源能正常取到直链，
-        // 而先 search 反而会命中「晴天 (Live)」等错误版本导致 musicUrl 失败。
-        // 因此策略为：先用数字 id 遍历所有平台（= 播放行为）；全失败才用 search 兜底。
-        let sample: [String: Any] = [
-            "id": "1295216600", "songId": "1295216600", "songid": "1295216600",
-            "name": "晴天", "songname": "晴天",
-            "singer": "周杰伦", "artist": "周杰伦",
-            "duration": 269000,
-        ]
-        let keyword = "晴天"
         let start = Date()
         let diag = PlaybackDiagnostics.shared
         diag.log("测试", "开始测试音源 \(meta.name) key=\(key)")
+        failedSlots.removeAll()   // 测试必须忽略播放留下的冷却，否则会把可用音源判死
         await engine.loadScript(meta.rawScript, key: key)
-        // 异步 inited 的音源轮询等平台上报（最多 300ms）。
-        for _ in 0..<6 where engine.availableSources().isEmpty {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        let platforms = engine.availableSources()
-        let platformCount = platforms.count
-        diag.log("测试", "\(meta.name) 上报平台 \(platformCount) 个")
-
-        // 只做一次 search 兜底：数字 id 全平台失败时才用，避免每次都搜到 Live 版。
-        var searchInfoByPlatform: [String: [String: Any]] = [:]
+        let reported = await engine.waitForInit(timeout: 2.0)
+        let platforms = orderedPlatforms(reported.isEmpty ? engine.availableSources() : reported)
+        diag.log("测试", "\(meta.name) 上报平台 \(platforms.count) 个\(platforms.isEmpty ? "" : ": " + platforms.joined(separator: ","))")
 
         var qualityResults: [QualityResult] = []
         var firstOK: LXResolvedURL?
-        // 用官方五档逐档测；每档映射成 lx 音质值，显示用官方中文名。
+        var lastDiag = ""
+
         for q in testQualities {
             let qStart = Date()
             let lxQ = Self.lxQuality(for: q)
+            let deadline = qStart.addingTimeInterval(max(2, timeout))
             var hit: LXResolvedURL?
-            var lastDiag = ""
-            // 整体 deadline：用户设的 timeout 是「这一档的总预算」，不是每个平台的预算。
-            // 之前每平台各吃 timeout 导致串行累加（5平台×5s=25s），实际远超设定值。
-            let deadline = qStart.addingTimeInterval(timeout)
-            func remaining() -> TimeInterval { max(0, deadline.timeIntervalSinceNow) }
 
-            // 第一轮：数字 id（与真实播放一致）
-            for platform in platforms where remaining() > 0.3 {
-                let budget = min(timeout, remaining())
-                if let result = await engine.resolveForPlatform(platform, musicInfo: sample,
-                                                                 quality: lxQ, timeout: budget),
-                   let finalURL = await verifyAudioURL(result.url) {
-                    hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
+            // 多首探针共用本档预算：第一首吃掉一半，失败还有第二首。
+            // 单一探针在某首歌无版权时会误判整个音源不可用。
+            var remainingProbes = Self.probes.count
+            for probe in Self.probes {
+                guard Date() < deadline else { break }
+                let share = deadline.timeIntervalSinceNow / Double(max(1, remainingProbes))
+                let probeDeadline = min(deadline, Date().addingTimeInterval(max(1.5, share)))
+                remainingProbes -= 1
+                if let r = await resolveWithSource(meta, track: probeTrack(probe),
+                                                   quality: lxQ, deadline: probeDeadline,
+                                                   tag: "测试") {
+                    hit = r
                     break
                 }
                 lastDiag = engine.diagnostic()
             }
-            // 第二轮兜底：仅当数字 id 全失败且音源支持 search，才用 search 的 musicInfo
-            if hit == nil {
-                for platform in platforms where engine.supportsSearch(platform: platform) && remaining() > 0.3 {
-                    if searchInfoByPlatform[platform] == nil {
-                        let songs = await engine.search(platform: platform, keyword: keyword,
-                                                        timeout: min(3, remaining()))
-                        if let first = songs.first { searchInfoByPlatform[platform] = first }
-                    }
-                    guard let info = searchInfoByPlatform[platform], remaining() > 0.3 else { continue }
-                    if let result = await engine.resolveForPlatform(platform, musicInfo: info,
-                                                                     quality: lxQ, timeout: min(timeout, remaining())),
-                       let finalURL = await verifyAudioURL(result.url) {
-                        hit = LXResolvedURL(url: finalURL, sourceName: result.sourceName, sourceLabel: meta.name)
-                        break
-                    }
-                    lastDiag = engine.diagnostic()
-                }
-            }
+
             let e = Date().timeIntervalSince(qStart)
-            if let result = hit {
-                qualityResults.append(QualityResult(quality: q, ok: true, elapsed: e))
-                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(result.sourceName) host=\(result.url.host() ?? "?")")
-                if firstOK == nil { firstOK = result }
+            if let hit {
+                qualityResults.append(QualityResult(quality: q, ok: true, elapsed: e, platform: hit.sourceName))
+                diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✓ \(String(format:"%.1f",e))s platform=\(hit.sourceName) host=\(hit.url.host() ?? "?")")
+                if firstOK == nil { firstOK = hit }
             } else {
-                qualityResults.append(QualityResult(quality: q, ok: false, elapsed: e))
+                qualityResults.append(QualityResult(quality: q, ok: false, elapsed: e, platform: nil))
                 diag.log("测试", "\(meta.name) \(q)(\(lxQ)) ✗ \(String(format:"%.1f",e))s 全平台失败 诊断=\(lastDiag.isEmpty ? "无" : lastDiag)")
             }
             // 默认五档时：前三档有损全失败就跳过后两档无损；用户自定义时全测。
@@ -437,11 +869,10 @@ final class LXSourceManager: ObservableObject {
         if ok {
             message = "支持音质：\(supported.isEmpty ? "？" : supported)"
                 + (firstOK?.url.host().map { " · \($0)" } ?? "")
+        } else if platforms.isEmpty {
+            message = "脚本未上报任何平台（需要联网拉取配置，或脚本已失效）"
         } else {
-            let diag = engine.diagnostic()
-            message = diag.isEmpty
-                ? "全部音质解析失败（上报平台 \(platformCount) 个）"
-                : diag
+            message = lastDiag.isEmpty ? "全部音质解析失败（上报平台 \(platforms.count) 个）" : lastDiag
         }
         let result = TestResult(key: key,
                                 name: meta.name.isEmpty ? key : meta.name,
@@ -451,7 +882,7 @@ final class LXSourceManager: ObservableObject {
                                 message: message,
                                 qualityResults: qualityResults)
         // 立即缓存到管理器，设置页列表可实时显示延迟与音质。
-        Task { @MainActor in self.testCache[key] = result }
+        await MainActor.run { self.testCache[key] = result }
         return result
     }
 
@@ -466,5 +897,28 @@ final class LXSourceManager: ObservableObject {
         case "higher", "high", "exhigh", "h", "320k": return "320k"
         default: return "320k"
         }
+    }
+}
+
+// MARK: - 测试探针构造
+
+extension Track {
+    /// 构造一首只用于音源测试的完整 Track（字段与真实接口返回一致）。
+    /// 旧实现用裸字典且缺 albumName，严格匹配的音源会误判失败。
+    init(probeID: Int, name: String, singer: String, albumName: String, durationMS: Int) {
+        self.id = probeID
+        self.name = name
+        self.artists = [ArtistRef(id: 0, name: singer)]
+        self.album = AlbumRef(id: 0, name: albumName, picUrl: nil)
+        self.durationMS = durationMS
+        self.alias = []
+        self.transNames = []
+        self.fee = 0
+        self.mvID = 0
+        self.trackNo = 0
+        self.disc = nil
+        self.noCopyright = false
+        self.isCloud = false
+        self.embeddedPrivilege = nil
     }
 }

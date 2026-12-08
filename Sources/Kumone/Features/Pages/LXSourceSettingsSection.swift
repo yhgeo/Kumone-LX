@@ -18,9 +18,19 @@ struct LXSourceSettingsSection: View {
     @State private var isImportingAll = false
     @State private var importAllResult: String?
     @State private var showImportAllResult = false
+    /// 更新检查与更新执行
+    @State private var checkingUpdates = false
+    @State private var pendingUpdates: [LXSourceManager.SourceUpdate] = []
+    @State private var showUpdates = false
+    @State private var updateMessage: String?
+    @State private var showUpdateMessage = false
     /// 测试参数：单档超时秒数、测试音质集合（可多选）。
-    @AppStorage("lx.testTimeout") private var testTimeout = 3
+    @AppStorage("lx.testTimeout") private var testTimeout = 8
     @AppStorage("lx.testQualities") private var testQualityRaw = ""
+    /// 播放解析预算：每个音源最多等多久、整首歌最多等多久。
+    @AppStorage("lx.playTimeout") private var playTimeout = 8
+    @AppStorage("lx.totalTimeout") private var totalTimeout = 20
+    @AppStorage("lx.skipTrialPlayback") private var skipTrial = false
     private var selectedQualities: [String] {
         let all = AudioQuality.allCases.map(\.rawValue)
         guard !testQualityRaw.isEmpty else { return all }
@@ -45,6 +55,17 @@ struct LXSourceSettingsSection: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
+                            // 有新版：显示 旧版本 → 新版本
+                            if let remote = manager.availableUpdates[source.key] {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "arrow.down.circle.fill")
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.orange)
+                                    Text("\(source.version.isEmpty ? "?" : source.version) → \(remote)")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundStyle(.orange)
+                                }
+                            }
                             // 测试结果：延迟 + 各音质 ✓/✗（直接显示在列表中）
                             if let r = manager.testCache[source.key] {
                                 HStack(spacing: 6) {
@@ -62,6 +83,20 @@ struct LXSourceSettingsSection: View {
                                 }
                             }
                         }
+                    }
+                    // 有新版时给一个一键更新按钮
+                    if let update = pendingUpdates.first(where: { $0.key == source.key }) {
+                        Button {
+                            Task { await applyUpdate(update) }
+                        } label: {
+                            if manager.updatingKeys.contains(source.key) {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.down.circle")
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                        .buttonStyle(.borderless)
                     }
                     Button {
                         Task { await test(source.key) }
@@ -91,7 +126,7 @@ struct LXSourceSettingsSection: View {
                     HStack {
                         Text("每档超时").font(.caption)
                         Spacer()
-                        Stepper("\(testTimeout) 秒", value: $testTimeout, in: 1...15)
+                        Stepper("\(testTimeout) 秒", value: $testTimeout, in: 3...20)
                             .font(.caption)
                     }
                     Text("测试音质").font(.caption)
@@ -113,6 +148,42 @@ struct LXSourceSettingsSection: View {
                     }
                 }
                 .padding(.vertical, 4)
+
+                // 播放解析预算：每个音源等多久、整首歌最多等多久。
+                // 旧版固定每源 2 秒，脚本一次远程请求就要 2 秒以上，可用音源被大量误杀。
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("播放解析·每源超时").font(.caption)
+                        Spacer()
+                        Stepper("\(playTimeout) 秒", value: $playTimeout, in: 3...20)
+                            .font(.caption)
+                    }
+                    HStack {
+                        Text("整首歌总预算").font(.caption)
+                        Spacer()
+                        Stepper("\(totalTimeout) 秒", value: $totalTimeout, in: 5...60)
+                            .font(.caption)
+                    }
+                    Toggle(isOn: $skipTrial) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("不播放试听片段").font(.caption)
+                            Text("音源全部失败时跳过 VIP 歌，而不是播 30 秒试听")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+
+                Button {
+                    Task { await checkUpdates() }
+                } label: {
+                    if checkingUpdates {
+                        ProgressView("检查更新中…")
+                    } else {
+                        Label("检查音源更新", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .disabled(checkingUpdates)
 
                 Button {
                     Task { await testAll() }
@@ -147,13 +218,13 @@ struct LXSourceSettingsSection: View {
                 Text(err).font(.caption).foregroundStyle(.red)
             }
 
-            Text("用《晴天》实测标准/较高/极高/无损/Hi-Res 五档（与官方音质一致），每档最多 2 秒。结果直接显示在列表；可用且快的排前面；只用《晴天》一首探针，失败不代表该音源对其它歌不可用，故不自动停用。")
+            Text("测试走与播放完全相同的解析路径：多首探针（晴天/稻香/起风了）× 脚本上报的全部平台，任一命中即通过。每档受「每档超时」整体约束；结果直接显示在列表，可用且快的排前面。失败不代表该音源对其它歌不可用，故不自动停用。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         } header: {
             Text("LX 自定义音源")
         } footer: {
-            Text("播放选源规则：网易云官方拿不到地址时，按下方列表从上到下逐个尝试 LX 音源，第一个解析成功的生效；LX 全失败再用内置解锁源。测试后列表按延迟自动排序（快的优先），不通的已停用。每个音源最多 2 秒。")
+            Text("播放选源规则：网易云官方拿不到完整地址（VIP/风控/试听）时，按下方列表从上到下逐个尝试 LX 音源。平台顺序固定为酷我→网易云→QQ→酷狗→咪咕；非网易云平台先按「歌名+专辑/歌手」搜索并打分匹配，再取链，避免播到翻唱/Live 版。LX 全失败再用内置解锁源，最后才退回官方试听。")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
         }
@@ -165,6 +236,109 @@ struct LXSourceSettingsSection: View {
         }
         .sheet(isPresented: $showImportAllResult) {
             importAllResultSheet
+        }
+        .sheet(isPresented: $showUpdates) {
+            updatesSheet
+        }
+        .sheet(isPresented: $showUpdateMessage) {
+            updateMessageSheet
+        }
+    }
+
+    // MARK: - 音源更新
+
+    private var updatesSheet: some View {
+        NavigationStack {
+            List {
+                if pendingUpdates.isEmpty {
+                    Text("全部音源都是最新版本")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(pendingUpdates) { update in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(update.name).font(.system(size: 14, weight: .medium))
+                            Text("\(update.currentVersion.isEmpty ? "?" : update.currentVersion) → \(update.remoteVersion)")
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                        Spacer()
+                        Button {
+                            Task { await applyUpdate(update) }
+                        } label: {
+                            if manager.updatingKeys.contains(update.key) {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("更新")
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                if !pendingUpdates.isEmpty {
+                    Button {
+                        Task { await applyAllUpdates() }
+                    } label: {
+                        Label("全部更新", systemImage: "arrow.down.circle")
+                    }
+                }
+            }
+            .navigationTitle("音源更新")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showUpdates = false }
+                }
+            }
+        }
+    }
+
+    private var updateMessageSheet: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(updateMessage ?? "").font(.system(size: 14))
+                Spacer()
+            }
+            .padding(20)
+            .navigationTitle("更新结果")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { showUpdateMessage = false }
+                }
+            }
+        }
+    }
+
+    private func checkUpdates() async {
+        await MainActor.run { checkingUpdates = true }
+        let found = await manager.checkAllUpdates()
+        await MainActor.run {
+            checkingUpdates = false
+            pendingUpdates = found
+            showUpdates = true
+        }
+    }
+
+    private func applyUpdate(_ update: LXSourceManager.SourceUpdate) async {
+        let ok = await manager.apply(update)
+        await MainActor.run {
+            if ok {
+                pendingUpdates.removeAll { $0.key == update.key }
+                updateMessage = "《\(update.name)》已更新到 \(update.remoteVersion)"
+            } else {
+                updateMessage = "《\(update.name)》更新失败，请检查网络或脚本来源"
+            }
+            showUpdateMessage = true
+        }
+    }
+
+    private func applyAllUpdates() async {
+        let result = await manager.updateAll()
+        await MainActor.run {
+            pendingUpdates.removeAll()
+            updateMessage = "更新完成：成功 \(result.ok) 个，失败 \(result.failed) 个"
+            showUpdateMessage = true
         }
     }
 
@@ -272,9 +446,12 @@ struct LXSourceSettingsSection: View {
     private func testAll() async {
         await MainActor.run { isTestingAll = true }
         var results: [LXSourceManager.TestResult] = []
+        // 全部测试只跑第一档音质：目的是排序与筛掉坏源，五档细测留给单个音源。
+        // 17 个音源 × 5 档 × 8 秒 = 11 分钟，没人会等。
+        let quickQualities = Array(selectedQualities.prefix(1))
         for source in manager.orderedSources {
             results.append(await manager.testSource(source.key, timeout: TimeInterval(testTimeout),
-                                                    qualities: selectedQualities))
+                                                    qualities: quickQualities))
         }
         await MainActor.run {
             isTestingAll = false

@@ -227,6 +227,10 @@ final class PlayerService: ObservableObject {
     private var lastRefusalCode: Int?
     private static let resolveLog = Logger(subsystem: "sb.moe.kumone", category: "playback")
     private var attemptedUnblockSources: Set<AudioSourceID> = []
+    /// 本次播放已试过且加载失败的 LX 音源 key；换源时排除，避免同一坏源反复占位。
+    private var attemptedLXSourceKeys: Set<String> = []
+    /// 当前正在播放的 LX 音源 key（加载失败时加入排除集）。
+    private var currentLXSourceKey: String?
     private var currentUnblockSourceID: AudioSourceID?
     /// The resolve generation that already spent its one reload after a
     /// failed item, so a reload that fails too gives up instead of looping.
@@ -760,6 +764,8 @@ final class PlayerService: ObservableObject {
         unblockSource = nil
         currentUnblockSourceID = nil
         attemptedUnblockSources.removeAll()
+        attemptedLXSourceKeys.removeAll()
+        currentLXSourceKey = nil
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
         isTrial = false
@@ -917,11 +923,14 @@ final class PlayerService: ObservableObject {
             lastResolveFailure = nil
             let lxQuality = LXSourceManager.lxQuality(for: quality)
             diag.log("兜底", "《\(track.name)》进入音源兜底")
-            if let lx = await LXSourceManager.shared.resolve(track: track, quality: lxQuality) {
+            if let lx = await LXSourceManager.shared.resolve(track: track, quality: lxQuality,
+                                                             excluding: attemptedLXSourceKeys) {
+                if let key = lx.sourceKey { attemptedLXSourceKeys.insert(key) }
+                currentLXSourceKey = lx.sourceKey
                 diag.log("兜底", "《\(track.name)》LX成功 platform=\(lx.sourceName) host=\(lx.url.host() ?? "?")")
                 // 显示真正的音源名字（如「溯音音源·酷我」），而不是 kw/mg 平台缩写。
                 unblockSource = "LX·\(lx.sourceLabel ?? lx.sourceName)·\(lx.sourceName)"
-                servedQuality = nil
+                servedQuality = lx.quality
                 isTrial = false
                 let result = await loadResolvedURL(track, url: lx.url, durationMS: nil,
                                                    generation: generation, resumeAt: resumeAt)
@@ -944,6 +953,15 @@ final class PlayerService: ObservableObject {
         // The cache was already searched above, before third-party sources.
         guard let url = resolvedURL else {
             diag.log("解析", "《\(track.name)》全部音源失败，将跳过")
+            handleUnplayable(track)
+            return
+        }
+        // 只拿到官方试听片段：用户开启「不播放试听」时直接跳过，
+        // 避免出现"显示在播放、实际只有 30 秒"的假象。
+        if data?.freeTrialInfo != nil,
+           UserDefaults.standard.bool(forKey: "lx.skipTrialPlayback") {
+            diag.log("解析", "《\(track.name)》仅官方试听片段，按设置跳过")
+            lastResolveFailure = String(localized: "仅提供试听片段")
             handleUnplayable(track)
             return
         }
@@ -1296,12 +1314,21 @@ final class PlayerService: ObservableObject {
         releaseCurrentPlaybackResources()
         let connectivity = error.map(ConnectivityFailure.matches) ?? false
 
+        // 这次加载的是 LX 音源：把它记进排除集，下次换源不会再选中同一个死链。
+        if let key = currentLXSourceKey {
+            attemptedLXSourceKeys.insert(key)
+            currentLXSourceKey = nil
+        }
+
         guard itemRetryGeneration != generation else {
             if connectivity {
                 handleConnectivityItemFailure(track: track, generation: generation)
                 return
             }
             Task {
+                // 先换下一个 LX 音源：同一个 URL 已证明加载失败，换源比重试更快，
+                // 也不会被内置解锁源（可能整源失效）挡在前面。
+                if await loadNextLXSource(track: track, generation: generation) { return }
                 guard SettingsManager.shared.canResolveUnblockedTracks,
                       await resolveAndLoadUnblocked(track, generation: generation) else {
                     guard generation == resolveGeneration else { return }
@@ -1329,6 +1356,31 @@ final class PlayerService: ObservableObject {
                 await resolveAndLoad(track, generation: generation, skipsLocalCopies: remoteURL == nil, resumeAt: resumeAt)
             }
         }
+    }
+
+    /// 换用下一个尚未尝试的 LX 音源并加载。成功返回 true。
+    /// 旧的换源逻辑直接跳到内置解锁源，导致第一个 LX 音源死链时整首歌被判死。
+    private func loadNextLXSource(track: Track, generation: Int,
+                                  resumeAt: TimeInterval = 0) async -> Bool {
+        guard generation == resolveGeneration else { return false }
+        let quality = SettingsManager.shared.audioQuality.rawValue
+        let lxQuality = LXSourceManager.lxQuality(for: quality)
+        guard let lx = await LXSourceManager.shared.resolve(track: track, quality: lxQuality,
+                                                             excluding: attemptedLXSourceKeys) else {
+            PlaybackDiagnostics.shared.log("兜底", "《\(track.name)》LX 无更多可用音源")
+            return false
+        }
+        if let key = lx.sourceKey { attemptedLXSourceKeys.insert(key) }
+        currentLXSourceKey = lx.sourceKey
+        unblockSource = "LX·\(lx.sourceLabel ?? lx.sourceName)·\(lx.sourceName)"
+        servedQuality = lx.quality
+        isTrial = false
+        PlaybackDiagnostics.shared.log("兜底", "《\(track.name)》换源 \(lx.sourceLabel ?? "") platform=\(lx.sourceName)")
+        let result = await loadResolvedURL(track, url: lx.url, durationMS: nil,
+                                           generation: generation, resumeAt: resumeAt)
+        if case .loaded = result { return true }
+        unblockSource = nil
+        return false
     }
 
     private func releaseAudioCacheLease(_ leaseID: UUID) {
