@@ -2,6 +2,7 @@ import Foundation
 import JavaScriptCore
 import CryptoKit
 import CommonCrypto
+import Security
 import os.log
 
 // MARK: - LX 自定义音源引擎
@@ -152,19 +153,50 @@ final class LXSourceEngine {
         events.setObject("showConfigView", forKeyedSubscript: "showConfigView" as NSString)
         ctx.setObject(events, forKeyedSubscript: "EVENT_NAMES" as NSString)
 
-        // request(url, options, callback) -> URLSession
-        // 对齐官方：支持 method / headers / body / form / formData / binary / timeout
+        // 官方 utils.buffer.from / randomBytes 返回的是真 Uint8Array，不是普通数组。
+        // 返回 [UInt8] 时脚本里的 .buffer / .byteLength / instanceof Uint8Array 全失效。
+        let uint8Ctor = ctx.evaluateScript("(function(b){return new Uint8Array(b)})")!
+
+        /// 构造已 resolve 的 Promise（官方 send/on 返回 Promise，脚本会 .then）
+        func resolvedPromise(_ value: Any?) -> JSValue {
+            let executor: @convention(block) (JSValue?, JSValue?) -> Void = { resolve, _ in
+                if let value {
+                    resolve?.call(withArguments: [value])
+                } else {
+                    resolve?.call(withArguments: [])
+                }
+            }
+            return JSValue(newPromiseIn: ctx, fromExecutor: executor)
+                ?? JSValue(undefinedIn: ctx)!
+        }
+
+
+        /// 构造已 reject 的 Promise
+        func rejectedPromise(_ message: String) -> JSValue {
+            let executor: @convention(block) (JSValue?, JSValue?) -> Void = { _, reject in
+                let err = JSValue(newErrorFromMessage: message, in: ctx)
+                reject?.call(withArguments: [err ?? NSNull()])
+            }
+            return JSValue(newPromiseIn: ctx, fromExecutor: executor)
+                ?? JSValue(undefinedIn: ctx)!
+        }
+
+        // request(url, options, callback) -> 取消函数（官方返回的是函数，不是对象）
+        // 支持 method / headers / body / form / formData / binary / timeout
         let requestFn: @convention(block) (String, JSValue?, JSValue?) -> JSValue = { [weak self] urlString, optionsValue, callback in
             guard let self, let ctx = self.context, self.shimGeneration == shimGen else {
                 return JSValue(undefinedIn: nil)
             }
-            let abort = JSValue(newObjectIn: ctx)!
             var aborted = false
-            abort.setObject(JSValue(object: { () in aborted = true }, in: ctx), forKeyedSubscript: "abort" as NSString)
+            var task: URLSessionDataTask?
+            let cancelFn: @convention(block) () -> Void = {
+                aborted = true
+                task?.cancel()
+            }
 
             guard let url = URL(string: urlString) else {
                 self.safeCall(callback, ["网络地址错误", NSNull(), NSNull()])
-                return abort
+                return JSValue(object: cancelFn, in: ctx)!
             }
             let opts = optionsValue?.toDictionary() ?? [:]
             let method = (opts["method"] as? String)?.uppercased() ?? "GET"
@@ -225,7 +257,7 @@ final class LXSourceEngine {
                 }
             }
 
-            let task = self.session.dataTask(with: req) { data, response, error in
+            task = self.session.dataTask(with: req) { data, response, error in
                 self.queue.async {
                     guard !aborted else { return }
                     if let error {
@@ -235,8 +267,9 @@ final class LXSourceEngine {
                     let http = response as? HTTPURLResponse
                     let bodyValue: Any
                     if wantsBinary, let data {
-                        // 官方 binary 模式返回 Buffer；这里给 Uint8Array（NSNumber 数组）
-                        bodyValue = data.map { NSNumber(value: $0) }
+                        // 官方 binary 模式返回 Buffer/Uint8Array
+                        bodyValue = uint8Ctor.call(withArguments: [data.map { NSNumber(value: $0) }])
+                            ?? NSNull()
                     } else if let data {
                         bodyValue = String(data: data, encoding: .utf8)
                             ?? String(data: data, encoding: .isoLatin1) ?? ""
@@ -253,9 +286,8 @@ final class LXSourceEngine {
                     self.safeCall(callback, [NSNull(), resp, bodyValue])
                 }
             }
-            task.resume()
-            abort.setObject(JSValue(object: { () in aborted = true; task.cancel() }, in: ctx), forKeyedSubscript: "abort" as NSString)
-            return abort
+            task?.resume()
+            return JSValue(object: cancelFn, in: ctx)!
         }
         ctx.setObject(JSValue(object: requestFn, in: ctx), forKeyedSubscript: "request" as NSString)
 
@@ -267,7 +299,7 @@ final class LXSourceEngine {
             if event == "request", let handler {
                 self.requestHandlers[".__pending__"] = handler
             }
-            return JSValue(object: true, in: ctx)!
+            return resolvedPromise(nil)
         }
         ctx.setObject(JSValue(object: onFn, in: ctx), forKeyedSubscript: "on" as NSString)
 
@@ -298,8 +330,12 @@ final class LXSourceEngine {
                     self.platformOrder = LXSourceEngine.officialPlatforms.filter { order.contains($0) }
                         + order.filter { !LXSourceEngine.officialPlatforms.contains($0) }.sorted()
                 }
+                return resolvedPromise(nil)
             }
-            return JSValue(object: true, in: ctx)!
+            if event == "updateAlert" || event == "showConfigView" {
+                return resolvedPromise(nil)
+            }
+            return rejectedPromise("The event is not supported: \(event)")
         }
         ctx.setObject(JSValue(object: sendFn, in: ctx), forKeyedSubscript: "send" as NSString)
 
@@ -344,39 +380,63 @@ final class LXSourceEngine {
 
         // utils.crypto.md5(str)：官方实现是 md5(encodeURIComponent(str))
         let md5Fn: @convention(block) (String) -> String = { str in
-            let encoded = str.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed
-                .subtracting(.init(charactersIn: "!$&'()*+,;=:@/~"))) ?? str
+            // 严格对齐 JS 的 encodeURIComponent 白名单：
+            // A-Z a-z 0-9 - _ . ! ~ * ' ( )
+            // 之前用 urlQueryAllowed 做减法，中文不会被编码，签名直接错。
+            let allowed = CharacterSet(charactersIn:
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.!~*'()")
+            let encoded = str.addingPercentEncoding(withAllowedCharacters: allowed) ?? str
             let digest = Insecure.MD5.hash(data: Data(encoded.utf8))
             return digest.map { String(format: "%02x", $0) }.joined()
         }
         // utils.buffer.from(str, encoding) -> Uint8Array（以 [UInt8] 数组表示）
-        let bufferFromFn: @convention(block) (JSValue?, String?) -> [UInt8] = { value, encoding in
+        /// 从 JS 的 Array / Uint8Array 取字节（JSC 的 toArray 对 TypedArray 不一定生效）
+        func bytesFrom(_ value: JSValue?) -> [UInt8] {
             guard let value else { return [] }
             if let arr = value.toArray() {
-                return arr.compactMap { ($0 as? NSNumber)?.uint8Value }
+                let mapped = arr.compactMap { ($0 as? NSNumber)?.uint8Value }
+                if !mapped.isEmpty { return mapped }
             }
-            let str = value.toString() ?? ""
-            switch encoding?.lowercased() {
-            case "base64":
-                guard let d = Data(base64Encoded: str) else { return [] }
-                return [UInt8](d)
-            case "hex":
-                var bytes: [UInt8] = []
-                var i = str.startIndex
-                while i < str.endIndex {
-                    let j = str.index(i, offsetBy: 2, limitedBy: str.endIndex) ?? str.endIndex
-                    bytes.append(UInt8(str[i..<j], radix: 16) ?? 0)
-                    i = j
+            let len = value.objectForKeyedSubscript("length")?.toInt32() ?? 0
+            guard len > 0, len < 8_000_000 else { return [] }
+            var out: [UInt8] = []
+            out.reserveCapacity(Int(len))
+            for i in 0..<Int(len) {
+                let n = value.atIndex(i)?.toInt32() ?? 0
+                out.append(UInt8(truncatingIfNeeded: n))
+            }
+            return out
+        }
+
+        let bufferFromFn: @convention(block) (JSValue?, String?) -> JSValue? = { value, encoding in
+            guard let value else { return uint8Ctor.call(withArguments: [[]]) }
+            var bytes: [UInt8] = []
+            if value.isString == false, let arr = value.toArray() {
+                bytes = arr.compactMap { ($0 as? NSNumber)?.uint8Value }
+            } else if value.isString == false {
+                bytes = bytesFrom(value)
+            } else {
+                let str = value.toString() ?? ""
+                switch encoding?.lowercased() {
+                case "base64":
+                    bytes = [UInt8](Data(base64Encoded: str) ?? Data())
+                case "hex":
+                    var i = str.startIndex
+                    while i < str.endIndex {
+                        let j = str.index(i, offsetBy: 2, limitedBy: str.endIndex) ?? str.endIndex
+                        bytes.append(UInt8(str[i..<j], radix: 16) ?? 0)
+                        i = j
+                    }
+                default:
+                    bytes = [UInt8](str.utf8)
                 }
-                return bytes
-            default:
-                return [UInt8](str.utf8)
             }
+            return uint8Ctor.call(withArguments: [bytes.map { NSNumber(value: $0) }])
         }
         // utils.buffer.bufToString(buf, format) -> String
         let bufToStringFn: @convention(block) (JSValue?, String?) -> String = { value, format in
-            guard let value, let arr = value.toArray() else { return "" }
-            let bytes = arr.compactMap { ($0 as? NSNumber)?.uint8Value }
+            let bytes = bytesFrom(value)
+            guard !bytes.isEmpty else { return "" }
             let data = Data(bytes)
             switch format?.lowercased() {
             case "base64": return data.base64EncodedString()
@@ -399,17 +459,22 @@ final class LXSourceEngine {
             let ivBytes = [UInt8](Data(base64Encoded: iv) ?? Data(iv.utf8))
             return LXCrypto.aes(input, mode: mode, key: keyBytes, iv: ivBytes) ?? input
         }
-        let rsaFn: @convention(block) (JSValue?, String) -> [UInt8] = { buffer, _ in
-            guard let buffer, let arr = buffer.toArray() else { return [] }
-            return arr.compactMap { ($0 as? NSNumber)?.uint8Value }
+        // 官方用 RSA/ECB/NoPadding 做签名。之前直接返回明文，等于没加密，
+        // 依赖 RSA 的音源（野花/野草等）签名必然被服务端拒绝。
+        let rsaFn: @convention(block) (JSValue?, String) -> JSValue? = { buffer, key in
+            let bytes = bytesFrom(buffer)
+            guard !bytes.isEmpty else { return uint8Ctor.call(withArguments: [[]]) }
+            let out = LXCrypto.rsa(bytes, pemBase64: key) ?? bytes
+            return uint8Ctor.call(withArguments: [out.map { NSNumber(value: $0) }])
         }
 
         let crypto = JSValue(newObjectIn: ctx)!
         crypto.setObject(JSValue(object: md5Fn, in: ctx), forKeyedSubscript: "md5" as NSString)
         crypto.setObject(JSValue(object: aesFn, in: ctx), forKeyedSubscript: "aesEncrypt" as NSString)
         crypto.setObject(JSValue(object: rsaFn, in: ctx), forKeyedSubscript: "rsaEncrypt" as NSString)
-        let randomFn: @convention(block) (NSNumber) -> [UInt8] = { size in
-            (0..<size.intValue).map { _ in UInt8.random(in: 0...255) }
+        let randomFn: @convention(block) (NSNumber) -> JSValue? = { size in
+            let bytes = (0..<max(0, size.intValue)).map { _ in NSNumber(value: UInt8.random(in: 0...255)) }
+            return uint8Ctor.call(withArguments: [bytes])
         }
         crypto.setObject(JSValue(object: randomFn, in: ctx), forKeyedSubscript: "randomBytes" as NSString)
 
@@ -461,7 +526,22 @@ final class LXSourceEngine {
                     cont.resume()
                     return
                 }
+                // 切脚本前必须把旧上下文的引用全部断掉：
+                //   - timers 里的 DispatchWorkItem 捕获了旧 JSValue，触发时旧 context 已释放 → JSC 崩溃（0.3.1 测试幻音时闪退）
+                //   - requestHandlers / lxValue 持有旧 JSValue，会拖住整个 context 不释放
+                self.timers.values.forEach { $0.cancel() }
+                self.timers.removeAll()
                 self.requestHandlers.removeAll()
+                self.lxValue = nil
+                if let old = self.context {
+                    // 打断 ctx -> lx -> send/on block -> ctx 的循环引用。
+                    // 不断开的话每切一个音源就泄漏整个 JS 堆（fish 639KB 脚本约几十 MB），
+                    // 19 个音源连续测试必然被 Jetsam 杀掉。
+                    old.setObject(nil as Any?, forKeyedSubscript: "lx" as NSString)
+                    old.setObject(nil as Any?, forKeyedSubscript: "console" as NSString)
+                    JSGarbageCollect(old.jsGlobalContextRef)
+                }
+                self.context = nil
                 self.capabilities.removeAll()
                 self.platformQualitys.removeAll()
                 self.platformOrder.removeAll()
@@ -580,8 +660,20 @@ final class LXSourceEngine {
                         }
                     }
                     let onRejected: @convention(block) (JSValue?) -> Void = { [weak self] value in
-                        let msg = value?.toString() ?? "未知错误"
-                        self?.queue.async { self?.lastDiagnostic = "[\(platform)] \(msg)" }
+                        // 脚本常 throw new Error() 不带 message，toString() 只有 "Error"。
+                        // 取 message + stack 首行，诊断才有信息量。
+                        let message = value?.objectForKeyedSubscript("message")?.toString() ?? ""
+                        let stack = value?.objectForKeyedSubscript("stack")?.toString() ?? ""
+                        let raw = value?.toString() ?? "未知错误"
+                        let detail: String
+                        if !message.isEmpty {
+                            detail = message
+                        } else if let first = stack.split(separator: "\n").first, !first.isEmpty {
+                            detail = String(first).prefix(120).description
+                        } else {
+                            detail = raw
+                        }
+                        self?.queue.async { self?.lastDiagnostic = "[\(platform)] \(detail)" }
                         finish(nil)
                     }
                     promise.invokeMethod("then", withArguments: [
@@ -732,6 +824,70 @@ enum LXCrypto {
         }
         guard status == kCCSuccess else { return nil }
         return Array(out.prefix(outLen))
+    }
+
+    /// RSA/ECB/NoPadding（官方 utils.crypto.rsaEncrypt 的实现）。
+    /// 公钥是 PEM 里的 base64 主体（可能带换行），可能是 X.509 SubjectPublicKeyInfo
+    /// 或 PKCS#1，两种都尝试。
+    static func rsa(_ input: [UInt8], pemBase64: String) -> [UInt8]? {
+        let cleaned = pemBase64
+            .replacingOccurrences(of: "-----BEGIN PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----BEGIN RSA PUBLIC KEY-----", with: "")
+            .replacingOccurrences(of: "-----END RSA PUBLIC KEY-----", with: "")
+            .components(separatedBy: .whitespacesAndNewlines).joined()
+        guard let der = Data(base64Encoded: cleaned), !der.isEmpty else { return nil }
+        let attrs: [CFString: Any] = [
+            kSecAttrKeyType: kSecAttrKeyTypeRSA,
+            kSecAttrKeyClass: kSecAttrKeyClassPublic,
+        ]
+        var key: SecKey?
+        if let k = SecKeyCreateWithData(der as CFData, attrs as CFDictionary, nil) {
+            key = k
+        } else if let pkcs1 = stripX509Header(der),
+                  let k = SecKeyCreateWithData(pkcs1 as CFData, attrs as CFDictionary, nil) {
+            key = k
+        }
+        guard let key else { return nil }
+        var error: Unmanaged<CFError>?
+        guard let out = SecKeyCreateEncryptedData(key, .rsaEncryptionRaw,
+                                                  Data(input) as CFData, &error) else { return nil }
+        return [UInt8](out as Data)
+    }
+
+    /// 从 X.509 SubjectPublicKeyInfo 中剥出 PKCS#1 RSAPublicKey（BIT STRING 内容）。
+    private static func stripX509Header(_ der: Data) -> Data? {
+        let bytes = [UInt8](der)
+        var i = 0
+        func readLen(_ idx: inout Int) -> Int? {
+            guard idx < bytes.count else { return nil }
+            let b = bytes[idx]; idx += 1
+            if b & 0x80 == 0 { return Int(b) }
+            let n = Int(b & 0x7f)
+            guard n > 0, n <= 4, idx + n <= bytes.count else { return nil }
+            var len = 0
+            for _ in 0..<n {
+                len = (len << 8) | Int(bytes[idx])
+                idx += 1
+            }
+            return len
+        }
+        guard bytes.count > 4, bytes[0] == 0x30 else { return nil }
+        i = 1
+        guard readLen(&i) != nil else { return nil }
+        // AlgorithmIdentifier SEQUENCE
+        guard i < bytes.count, bytes[i] == 0x30 else { return nil }
+        i += 1
+        guard let algLen = readLen(&i) else { return nil }
+        i += algLen
+        // BIT STRING
+        guard i < bytes.count, bytes[i] == 0x03 else { return nil }
+        i += 1
+        guard let bitLen = readLen(&i) else { return nil }
+        i += 1   // unused bits count
+        let end = min(i + bitLen - 1, bytes.count)
+        guard i < end else { return nil }
+        return Data(bytes[i..<end])
     }
 }
 

@@ -361,9 +361,9 @@ final class LXSourceManager: ObservableObject {
         case playable(URL)
         /// AVPlayer 解不了的容器（ogg/opus/webm/ape/wma）。酷我的 320k 就是 ogg，
         /// 旧实现只验证 HTTP 状态码，验证通过却播不出来 → 整首歌被跳过。
-        case unsupportedFormat
-        /// 网页/纯文本/试听片段/时长明显不符/死链
-        case rejected
+        case unsupportedFormat(String)
+        /// 网页/纯文本/试听片段/时长明显不符/死链。带具体原因，诊断才有意义。
+        case rejected(String)
     }
 
     /// 验证音源 URL 是否可播，并返回「最终可播的 URL」。
@@ -374,7 +374,7 @@ final class LXSourceManager: ObservableObject {
     /// 同时按时长过滤试听片段与明显错误的文件（"播放不相关音频"的最后一道闸）。
     private func probeAudioURL(_ url: URL, expectedSeconds: TimeInterval = 0,
                                quality: String = "320k", depth: Int = 0) async -> AudioProbe {
-        if depth > 2 { return .rejected }
+        if depth > 2 { return .rejected("重定向超过 2 层") }
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.setValue("bytes=0-2047", forHTTPHeaderField: "Range")
@@ -383,8 +383,8 @@ final class LXSourceManager: ObservableObject {
         request.timeoutInterval = 6
         do {
             let (bytes, response) = try await URLSession.shared.bytes(for: request)
-            guard let http = response as? HTTPURLResponse else { return .rejected }
-            guard (200...206).contains(http.statusCode) else { return .rejected }
+            guard let http = response as? HTTPURLResponse else { return .rejected("非 HTTP 响应") }
+            guard (200...206).contains(http.statusCode) else { return .rejected("HTTP \(http.statusCode)") }
             let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
             let finalURL = response.url ?? url
 
@@ -409,16 +409,18 @@ final class LXSourceManager: ObservableObject {
                                                    quality: quality, depth: depth + 1)
                     }
                 }
-                return .rejected
+                return .rejected("JSON 里没有可用 url")
             }
             // 网页/纯文本错误页：拒绝
-            if contentType.contains("text/html") || contentType.contains("text/plain") { return .rejected }
-            guard !head.isEmpty else { return .rejected }
+            if contentType.contains("text/html") || contentType.contains("text/plain") {
+                return .rejected("网页/文本响应 \(contentType)")
+            }
+            guard !head.isEmpty else { return .rejected("响应体为空") }
 
             // 容器格式：AVPlayer 不支持 Ogg/Opus/WebM/APE/WMA。
             // 酷我 320k 接口固定返回 .ogg（audio/ogg），这是「验证通过却跳过」的元凶。
             if !Self.isPlayableContainer(contentType: contentType, url: finalURL) {
-                return .unsupportedFormat
+                return .unsupportedFormat("\(contentType.isEmpty ? "?" : contentType) .\(finalURL.pathExtension)")
             }
 
             // 总长度：优先 Content-Range，其次 Content-Length（200 响应）
@@ -430,7 +432,7 @@ final class LXSourceManager: ObservableObject {
                 total = http.expectedContentLength
             }
             // 「仅可在XX最新版播放」这类提示音片段通常一百多 KB
-            if total > 0, total < 400_000 { return .rejected }
+            if total > 0, total < 400_000 { return .rejected("片段仅 \(total / 1024)KB") }
             // 时长合理性：按音质估算比特率，估算时长与歌曲时长差太多就是错误文件。
             // 无损按 1600kbps 估（实测 52MB/269s ≈ 1570kbps），用 900 会把正常 flac 误判成"过长"。
             if total > 0, expectedSeconds > 60 {
@@ -440,12 +442,16 @@ final class LXSourceManager: ObservableObject {
                 else if quality.contains("320") { kbps = 320 }
                 else { kbps = 128 }
                 let estimated = Double(total) * 8 / (kbps * 1000)
-                if estimated < expectedSeconds * 0.4 { return .rejected }   // 试听/片段
-                if estimated > expectedSeconds * 3.0 { return .rejected }   // 串烧/整张专辑/错误文件
+                if estimated < expectedSeconds * 0.4 {
+                    return .rejected("估算时长 \(Int(estimated))s，歌曲 \(Int(expectedSeconds))s（片段）")
+                }
+                if estimated > expectedSeconds * 3.0 {
+                    return .rejected("估算时长 \(Int(estimated))s，歌曲 \(Int(expectedSeconds))s（文件不符）")
+                }
             }
             return .playable(finalURL)
         } catch {
-            return .rejected
+            return .rejected(error.localizedDescription)
         }
     }
 
@@ -469,8 +475,11 @@ final class LXSourceManager: ObservableObject {
     private static let platformPriority = ["kw", "wy", "tx", "kg", "mg"]
 
     private func orderedPlatforms(_ reported: [String]) -> [String] {
-        var result = Self.platformPriority.filter { reported.contains($0) }
-        result += reported.filter { !Self.platformPriority.contains($0) }.sorted()
+        // local 是 LX 的本地文件平台，音源不该处理；helloworld 上报了它，
+        // 每次调用都抛「[local] 不支持」，还把其它平台的错误盖掉。
+        let usable = reported.filter { $0 != "local" }
+        var result = Self.platformPriority.filter { usable.contains($0) }
+        result += usable.filter { !Self.platformPriority.contains($0) }.sorted()
         return result
     }
 
@@ -642,11 +651,11 @@ final class LXSourceManager: ObservableObject {
                                                           sourceLabel: meta.name, sourceKey: meta.key,
                                                           quality: q),
                                        error: "")
-            case .unsupportedFormat:
-                lastError = "容器不支持(\(q))"
+            case .unsupportedFormat(let why):
+                lastError = "\(q) 容器不支持: \(why)"
                 continue
-            case .rejected:
-                lastError = "地址不可播(\(q)) \(result.url.host() ?? "")"
+            case .rejected(let why):
+                lastError = "\(q) 不可播: \(why)"
                 continue
             }
         }
@@ -674,11 +683,11 @@ final class LXSourceManager: ObservableObject {
                                                                   sourceLabel: meta.name, sourceKey: meta.key,
                                                                   quality: q),
                                                error: "")
-                    case .unsupportedFormat:
-                        lastError = "容器不支持(\(q))(search)"
+                    case .unsupportedFormat(let why):
+                        lastError = "\(q)(search) 容器不支持: \(why)"
                         continue
-                    case .rejected:
-                        lastError = "地址不可播(\(q))(search)"
+                    case .rejected(let why):
+                        lastError = "\(q)(search) 不可播: \(why)"
                         continue
                     }
                 }

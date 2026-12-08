@@ -2,6 +2,27 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.3.2 - 2026-12-08
+
+修测试中途闪退，并把宿主协议剩下 5 处与官方 preload 的差异补齐。
+
+### 闪退
+- `loadScript` 切脚本时没清 `timers`：旧脚本的 `setTimeout` 回调在已释放的 JSContext 上执行，JSC 直接崩（日志停在「幻音 上报平台 4 个」）
+- 断开 `ctx → lx → send/on block → ctx` 循环引用，并在切换时 `JSGarbageCollect`。不断开的话每切一个音源泄漏整个 JS 堆，19 个音源连续测试必被 Jetsam 杀掉
+
+### 协议对齐（官方 user-api-preload.js）
+- `lx.send()` / `lx.on()` 返回 **Promise**（之前返回 `true`，脚本 `.then()` 直接报错）
+- `lx.request()` 返回**取消函数**（之前返回带 `.abort` 的对象，脚本 `cancel()` 报错）
+- `utils.crypto.rsaEncrypt` **真实实现 RSA/ECB/NoPadding**（之前原样返回明文，签名必然错，野花/野草因此全平台 Error）
+- `utils.buffer.from` / `randomBytes` 返回**真 Uint8Array**（之前是普通数组，`.buffer`/`.byteLength` 失效）
+- `utils.crypto.md5` 严格对齐 `encodeURIComponent` 白名单（之前中文不编码，签名错）
+
+### 其它
+- 过滤 `local` 平台：helloworld 上报了它，每次抛「[local] 不支持」还盖掉其它平台错误
+- 验证失败带具体原因：`HTTP 403` / `片段仅 300KB` / `估算时长 30s，歌曲 269s` / `audio/ogg .ogg`
+- JS 异常取 `message` + `stack` 首行，不再只有 "Error"
+- 版本 0.3.1 → 0.3.2
+
 ## 0.3.1 - 2026-12-08
 
 修 0.3.0 实测暴露的问题：测试只试到 1-2 个平台就超时、能用的音源没被启用、SSL 被拒。
