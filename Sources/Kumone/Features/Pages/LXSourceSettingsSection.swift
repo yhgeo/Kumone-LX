@@ -458,7 +458,7 @@ struct LXSourceSettingsSection: View {
         // 音源在不同档位的行为完全不同（酷我 128k 返 410 死链、320k 返 ogg、flac 正常）。
         let quickQualities = [SettingsManager.shared.audioQuality.rawValue]
         // 并发 3 个音源、每个独立 JSContext：19 个音源从 2.5 分钟压到 40 秒左右。
-        let quickTimeout = min(TimeInterval(testTimeout), 8)
+        let quickTimeout = min(TimeInterval(testTimeout), 12)
         let results = await manager.testAllConcurrently(timeout: quickTimeout,
                                                         qualities: quickQualities,
                                                         maxConcurrent: 3)

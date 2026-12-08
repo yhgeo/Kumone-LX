@@ -2,6 +2,21 @@
 
 Kumone-LX 定制版版本记录（基于 missuo/kumone）。完整改动说明见 [README_MODIFICATIONS.md](README_MODIFICATIONS.md)，架构与排查见 [TECHNICAL_NOTES.md](TECHNICAL_NOTES.md)。
 
+## 0.3.5 - 2026-12-08
+
+0.3.4 实测 7 个音源可用（fish/suyin/qdy/jiexiang/qingliang/xinglan/yuningxi），继续压缩误判与日志噪声。
+
+### 诊断准确性
+- **`[kw] undefined` 修掉**：`message` 属性是 `undefined` 时 `?.toString()` 得到字符串 "undefined"，被当成有效信息。现在判 `isUndefined`/`isNull`，退到 stack 首行，再退到「脚本 reject 了空值」
+- **超时不再无诊断**：`resolveForPlatform`/`search` 的 `asyncAfter` 超时分支补 `[kw] 超时 4.0s 未返回`。之前一堆「无返回」其实全是超时
+- 单平台预算 3.0s → 4.0s；测试总预算上限 8s → 12s（并发 3，9 个平台能跑完 3 轮）
+
+### 日志
+- 测试失败详情只由 `testSource` 汇总一条，`resolveWithSource` 不再每个探针刷一遍
+- 新增测试总结：`全部完成：7/19 可用 耗时 48s [fish,yuningxi,...]`
+- 播放日志：音源列表只在变化时打完整，其余打 `解析开始 启用19 黑名单1`
+- 日志上限 600 → 2000 条（一次全量测试就 100+ 条，600 条两轮就滚掉了）
+
 ## 0.3.4 - 2026-12-08
 
 修 0.3.3 仍闪退（日志停在「ikun音源 上报平台 3 个」后 3 秒）。

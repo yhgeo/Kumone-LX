@@ -733,16 +733,26 @@ final class LXSourceEngine {
                         self.queue.async {
                             guard self.shimGeneration == gen else { finish(nil); return }
                             // 脚本常 throw new Error() 不带 message，toString() 只有 "Error"。
-                            let message = value?.objectForKeyedSubscript("message")?.toString() ?? ""
-                            let stack = value?.objectForKeyedSubscript("stack")?.toString() ?? ""
-                            let raw = value?.toString() ?? "未知错误"
+                            // 注意 message 可能是 undefined，`?.toString()` 会得到字符串 "undefined"，
+                            // 日志里就会出现 `[kw] undefined` 这种没信息量的诊断。
+                            func textOf(_ key: String) -> String {
+                                guard let v = value?.objectForKeyedSubscript(key) else { return "" }
+                                if v.isUndefined || v.isNull { return "" }
+                                let t = v.toString() ?? ""
+                                return t == "undefined" || t == "null" ? "" : t
+                            }
+                            let message = textOf("message")
+                            let stack = textOf("stack")
+                            let raw = value?.toString() ?? ""
                             let detail: String
                             if !message.isEmpty {
                                 detail = message
                             } else if let first = stack.split(separator: "\n").first, !first.isEmpty {
                                 detail = String(first).prefix(120).description
-                            } else {
+                            } else if !raw.isEmpty, raw != "undefined", raw != "null" {
                                 detail = raw
+                            } else {
+                                detail = "脚本 reject 了空值（无 message/stack）"
                             }
                             self.lastDiagnostic = "[\(platform)] \(detail)"
                             finish(nil)
@@ -752,7 +762,12 @@ final class LXSourceEngine {
                         JSValue(object: onFulfilled, in: ctx)!,
                         JSValue(object: onRejected, in: ctx)!,
                     ])
-                    self.queue.asyncAfter(deadline: .now() + max(0.5, timeout)) { finish(nil) }
+                    self.queue.asyncAfter(deadline: .now() + max(0.5, timeout)) {
+                        if !finished {
+                            self.lastDiagnostic = "[\(platform)] 超时 \(String(format: "%.1f", timeout))s 未返回"
+                        }
+                        finish(nil)
+                    }
                 } else {
                     let text = promise.toString() ?? ""
                     if let url = URL(string: text), url.scheme?.hasPrefix("http") == true {
@@ -828,7 +843,12 @@ final class LXSourceEngine {
                         JSValue(object: onFulfilled, in: ctx)!,
                         JSValue(object: onRejected, in: ctx)!,
                     ])
-                    self.queue.asyncAfter(deadline: .now() + max(1, timeout)) { finish([]) }
+                    self.queue.asyncAfter(deadline: .now() + max(1, timeout)) {
+                        if !finished {
+                            self.lastDiagnostic = "[search:\(platform)] 超时 \(String(format: "%.1f", timeout))s 未返回"
+                        }
+                        finish([])
+                    }
                 } else {
                     finish(promise.toArray() as? [[String: Any]] ?? [])
                 }

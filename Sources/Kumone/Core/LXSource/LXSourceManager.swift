@@ -36,6 +36,8 @@ final class LXSourceManager: ObservableObject {
     private let failureCooldown: TimeInterval = 60  // 1 分钟后允许重试
     /// 会话内成功次数：上次成功的音源优先试，第二次播放不用从第一个开始扫。
     private var successScore: [String: Int] = [:]
+    /// 上次完整打印过的启用列表，避免每首歌都刷一长串音源名。
+    private var lastLoggedKeys = ""
 
     /// 手动测试后清空失败黑名单，让用户能立即重试。
     func resetFailures() {
@@ -510,7 +512,13 @@ final class LXSourceManager: ObservableObject {
         let perSource = prefSeconds("lx.playTimeoutV2", 8)
         let totalBudget = max(perSource, prefSeconds("lx.totalTimeoutV2", 30))
         let hardDeadline = Date().addingTimeInterval(totalBudget)
-        diag.log("音源", "播放解析启用音源 \(keys.count) 个: \(keys.joined(separator: ",")) 黑名单 \(failedSlots.count) 个 预算\(Int(perSource))s/源 总\(Int(totalBudget))s")
+        let keysLine = keys.joined(separator: ",")
+        if keysLine != lastLoggedKeys {
+            diag.log("音源", "解析启用 \(keys.count) 个: \(keysLine) 预算\(Int(perSource))s/源 总\(Int(totalBudget))s")
+            lastLoggedKeys = keysLine
+        } else {
+            diag.log("音源", "解析开始 启用\(keys.count) 黑名单\(failedSlots.count)")
+        }
 
         for key in keys {
             if Date() > hardDeadline {
@@ -625,10 +633,10 @@ final class LXSourceManager: ObservableObject {
 
         let summary = errors.prefix(6).joined(separator: " | ")
         if let hit {
-            diag.log(tag, "✓ \(meta.name) key=\(key) platform=\(hit.sourceName) q=\(hit.quality ?? quality) host=\(hit.url.host() ?? "?") 验证通过")
+            diag.log(tag, "✓ \(meta.name) platform=\(hit.sourceName) q=\(hit.quality ?? quality) host=\(hit.url.host() ?? "?")")
             return (hit, "")
         }
-        diag.log(tag, "✗ \(meta.name) key=\(key) 全部平台失败 诊断=\(summary.isEmpty ? "无" : summary)")
+        // 失败详情只返回给调用方，由播放/测试各自汇总成一条，避免每个探针刷一遍
         return (nil, summary)
     }
 
@@ -653,7 +661,7 @@ final class LXSourceManager: ObservableObject {
         var lastError = ""
         for q in ladder {
             guard Date() < deadline else { break }
-            let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.0)
+            let budget = min(max(1.2, deadline.timeIntervalSinceNow), 4.0)
             guard let result = await engine.resolveForPlatform(
                 platform, musicInfo: track.lxMusicInfo, quality: q, timeout: budget) else {
                 lastError = cleanDiagnostic(engine.diagnostic())
@@ -685,7 +693,7 @@ final class LXSourceManager: ObservableObject {
             if let best = Self.bestMatch(in: songs, for: track) {
                 for q in ladder {
                     guard Date() < deadline else { break }
-                    let budget = min(max(1.2, deadline.timeIntervalSinceNow), 3.0)
+                    let budget = min(max(1.2, deadline.timeIntervalSinceNow), 4.0)
                     guard let result = await engine.resolveForPlatform(
                         platform, musicInfo: best, quality: q, timeout: budget) else {
                         lastError = cleanDiagnostic(engine.diagnostic())
@@ -991,6 +999,7 @@ final class LXSourceManager: ObservableObject {
                              maxConcurrent: Int = 3) async -> [TestResult] {
         let metas = orderedSources
         guard !metas.isEmpty else { return [] }
+        let startedAt = Date()
         var results: [TestResult] = []
         await withTaskGroup(of: TestResult.self) { group in
             var iterator = metas.makeIterator()
@@ -1018,6 +1027,10 @@ final class LXSourceManager: ObservableObject {
                 }
             }
         }
+        let okList = results.filter(\.ok)
+        PlaybackDiagnostics.shared.log("测试",
+            "全部完成：\(okList.count)/\(results.count) 可用 耗时\(Int(Date().timeIntervalSince(startedAt)))s"
+            + (okList.isEmpty ? "" : " [" + okList.map(\.name).joined(separator: ",") + "]"))
         return results
     }
 
