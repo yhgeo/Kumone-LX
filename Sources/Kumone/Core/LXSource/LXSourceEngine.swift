@@ -541,9 +541,12 @@ final class LXSourceEngine {
                     "action": "musicUrl",
                     "info": ["type": quality, "musicInfo": musicInfo],
                 ]
-                // 官方是 events.request.call(globalThis.lx, {...})，部分脚本依赖 this.request
-                guard let promise = handler.call(withArguments: [JSValue(object: payload, in: ctx)!],
-                                                 instance: self.lxValue) else {
+                // 官方是 events.request.call(globalThis.lx, {...})，部分脚本依赖 this.request。
+                // JavaScriptCore 的 JSValue 没有 call(withArguments:instance:)，
+                // 用 Function.prototype.call 显式绑定 this。
+                let thisArg = self.lxValue ?? JSValue(undefinedIn: ctx)!
+                guard let promise = handler.invokeMethod("call", withArguments: [thisArg,
+                                                 JSValue(object: payload, in: ctx)!]) else {
                     cont.resume(returning: nil)
                     return
                 }
@@ -615,8 +618,9 @@ final class LXSourceEngine {
                     "action": "search",
                     "info": ["keyword": keyword, "page": 1, "limit": 10],
                 ]
-                guard let promise = handler.call(withArguments: [JSValue(object: payload, in: ctx)!],
-                                                 instance: self.lxValue) else {
+                let thisArg = self.lxValue ?? JSValue(undefinedIn: ctx)!
+                guard let promise = handler.invokeMethod("call", withArguments: [thisArg,
+                                                 JSValue(object: payload, in: ctx)!]) else {
                     cont.resume(returning: [])
                     return
                 }

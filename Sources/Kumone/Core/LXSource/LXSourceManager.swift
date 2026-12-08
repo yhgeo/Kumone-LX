@@ -628,7 +628,7 @@ final class LXSourceManager: ObservableObject {
     static func bestMatch(in songs: [[String: Any]], for track: Track) -> [String: Any]? {
         var best: ([String: Any], Double)?
         for song in songs {
-            let score = matchScore(song, track)
+            let score = matchScore(song, track: track)
             if score >= 60, best == nil || score > best!.1 {
                 best = (song, score)
             }
